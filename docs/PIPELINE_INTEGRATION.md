@@ -76,29 +76,51 @@ pipelines:
 ```
 
 ### GitHub Actions
-Use `if: always()` for the report upload step.
+
+Step summary, PR comments, auto-baseline, and smart PR skipping are all enabled by default.
 
 ```yaml
+name: InfraScan
+on: [push, pull_request]
+
+permissions:
+  pull-requests: write  # Required for PR comments
+  contents: read        # Required for checkout
+
 jobs:
   infrascan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run Scan
-        uses: soldevelo/infrascan@v1.0.5
+      
+      - uses: soldevelo/infrascan@v1
         with:
+          scanner: comprehensive
           format: html
-          out: report.html
-      - name: Upload Report
-        uses: actions/upload-artifact@v4
+          out: infrascan-report.html
+          # Optional: fail-on: high_critical
+      
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: infrascan-report
-          path: report.html
+          path: infrascan-report.html
 ```
+
+**What you get automatically:**
+- 📊 **Step summary** — full scan results in the workflow run's Summary tab
+- 💬 **PR comment** — grade table, cost estimate, and new CRITICAL/HIGH findings on every PR
+- 📈 **Cost delta** — automatic baseline management shows infrastructure cost changes
+- ⏭️ **Smart skipping** — skips scan when no matching files changed in PRs
+- 🔔 **Inline annotations** — `::error` and `::warning` markers in PR diff view
+
+See [GITHUB_ACTION.md](GITHUB_ACTION.md) for full documentation of all inputs and features.
+
+---
 
 ## 💡 Pro Tips
 *   **Console Visibility:** InfraScan v1.0.4+ prints a colored summary directly to the terminal. You don't always need to download the HTML report to see what's wrong.
+*   **Selective Scanning:** For large monorepos, use `-f` or `--include` to scan only the modified directories or files. This speeds up the scan and reduces noise from unrelated projects.
 *   **Selective Scanners:** If you only care about costs, use `--scanner regex`. If you only care about security, use `--scanner checkov`.
 *   **Kubernetes Projects:** InfraScan auto-detects Kubernetes manifests. If your repo contains K8s YAML files alongside Terraform, you can force the framework with `--framework kubernetes`.
 *   **Ignore False Positives:** Use standard Checkov inline comments (e.g., `#checkov:skip=CKV_AWS_1:Reason`) to skip specific security checks that are intentional in your environment.
@@ -136,22 +158,29 @@ pipelines:
 
 ### Example — GitHub Actions for Kubernetes project
 ```yaml
+name: InfraScan K8s Audit
+on: [push, pull_request]
+
+permissions:
+  pull-requests: write
+  contents: read
+
 jobs:
   infrascan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run K8s Scan
-        uses: soldevelo/infrascan@v1.0.5
+      
+      - uses: soldevelo/infrascan@v1
         with:
           framework: kubernetes
           scanner: comprehensive
           format: html
-          out: report.html
-      - name: Upload Report
-        uses: actions/upload-artifact@v4
+          out: infrascan-report.html
+      
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: infrascan-report
-          path: report.html
+          name: infrascan-k8s-report
+          path: infrascan-report.html
 ```

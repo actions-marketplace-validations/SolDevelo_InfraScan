@@ -53,18 +53,34 @@ header {
 
 .logo {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    /* Back to center for better overall feel */
     justify-content: center;
     gap: 0.75rem;
-    margin-bottom: 1.25rem;
+    margin-bottom: 2rem;
+}
+
+.main-brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+}
+
+.main-logo {
+    width: auto;
+    height: 110px; /* Slightly refined size for better symmetry */
+    max-width: 100%;
+    display: block;
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), filter 0.3s ease;
+    filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.4));
 }
 
 .github-stars-badge {
     display: flex;
     align-items: center;
     transition: transform 0.2s ease;
-    margin-left: 0.5rem;
+    opacity: 0.9;
 }
 
 .github-stars-badge:hover {
@@ -87,10 +103,10 @@ header {
 }
 
 .brand-divider {
-    height: 18px;
+    height: 40px; /* Taller divider for the larger logo */
     width: 1px;
     background: var(--border);
-    margin: 0 0.75rem 0 0;
+    margin: 0 1.5rem; /* Symmetric horizontal spacing */
 }
 
 .logo-link {
@@ -99,20 +115,21 @@ header {
     display: inline-block;
 }
 
-h1 {
-    font-size: 1.75rem;
-    font-weight: 800;
-    line-height: 1.1;
-    background: linear-gradient(to right, #818cf8, #c084fc);
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    letter-spacing: -0.025em;
-    transition: all 0.3s ease;
+.logo-link:hover .main-logo {
+    transform: scale(1.02) translateY(-4px);
+    filter: drop-shadow(0 12px 24px rgba(99, 102, 241, 0.5)) brightness(1.1);
 }
 
-.logo-link:hover h1 {
-    filter: brightness(1.2);
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border-width: 0;
 }
 
 .subtitle {
@@ -262,6 +279,11 @@ h1 {
     font-weight: 500;
     transition: all 0.2s;
     border-bottom: 2px solid transparent;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
 }
 
 .tab-btn:hover {
@@ -1521,6 +1543,36 @@ select option:disabled {
 }
 
 /* Occurrences list styling */
+.occurrences-expand {
+    margin: 0.5rem 0;
+}
+
+.occurrences-summary {
+    cursor: pointer;
+    user-select: none;
+    list-style: none; 
+    display: block;
+}
+
+.occurrences-summary::-webkit-details-marker {
+    display: none;
+}
+
+.occurrences-summary::before {
+    content: '\25B6  ';
+    font-size: 0.7em;
+    vertical-align: middle;
+    color: var(--text-secondary);
+}
+
+.occurrences-expand[open] .occurrences-summary::before {
+    content: '\25BC  ';
+}
+
+.occurrences-summary:hover {
+    color: var(--text-main);
+}
+
 .occurrences-list {
     margin: 1rem 0;
     padding: 0.5rem;
@@ -2204,6 +2256,12 @@ textarea:focus {
     font-size: 0.9rem;
 }
 
+.grade-savings-inline {
+    margin-top: 0.6rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--border);
+}
+
 .grade-detail-label {
     color: var(--text-muted);
 }
@@ -2250,11 +2308,180 @@ textarea:focus {
     color: #93c5fd;
 }
 
+/* ── Savings Card ── */
+.savings-card {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(5, 150, 105, 0.06));
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: 12px;
+    padding: 1.5rem;
+    margin: 1.25rem 0;
+}
+
+.savings-card-header {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.75rem;
+}
+
+.savings-icon { font-size: 1.4rem; }
+
+.savings-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--text-main);
+    flex: 1;
+}
+
+.savings-badge {
+    font-size: 0.75rem;
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+    padding: 2px 8px;
+    border-radius: 20px;
+    font-weight: 500;
+    text-transform: capitalize;
+}
+
+.savings-amount {
+    font-size: 2rem;
+    font-weight: 800;
+    color: #10b981;
+    letter-spacing: -0.5px;
+    line-height: 1.1;
+}
+
+.savings-unit {
+    font-size: 0.95rem;
+    font-weight: 500;
+    color: #6ee7b7;
+    margin-left: 4px;
+}
+
+.savings-pct-line {
+    margin-top: 0.35rem;
+    font-size: 0.87rem;
+    color: var(--text-secondary);
+}
+
+.savings-pct { color: #fbbf24; font-weight: 600; }
+
+.savings-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 1rem;
+    font-size: 0.85rem;
+    table-layout: fixed;
+}
+
+.savings-table th {
+    text-align: left;
+    color: var(--text-secondary);
+    font-weight: 600;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    padding: 0.4rem 0.5rem;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.savings-table td {
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+    vertical-align: top;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    max-width: 0;
+}
+
+.savings-table tr:last-child td { border-bottom: none; }
+/* ───────────────── */
+
 .recommendations-section {
     background: rgba(99, 102, 241, 0.1);
     border: 1px solid rgba(99, 102, 241, 0.3);
     border-radius: 8px;
     padding: 1.5rem;
+}
+
+/* Two-column insights row: recommendations (left) + savings panel (right) */
+.insights-row {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1rem;
+    margin-top: 1rem;
+}
+
+.insights-row.has-savings {
+    grid-template-columns: 1fr 1fr;
+}
+
+/* Savings panel */
+.savings-panel {
+    background: rgba(16, 185, 129, 0.07);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    border-radius: 8px;
+    padding: 1.5rem;
+}
+
+.savings-panel-title {
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin-bottom: 0.75rem;
+    color: var(--text-main);
+}
+
+.savings-panel-amount {
+    font-size: 1.6rem;
+    font-weight: 700;
+    color: var(--success);
+    line-height: 1.2;
+}
+
+.savings-panel-unit {
+    font-size: 1rem;
+    font-weight: 400;
+    color: var(--text-secondary);
+    margin-left: 2px;
+}
+
+.savings-panel-pct {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    margin-top: 0.2rem;
+    margin-bottom: 0.5rem;
+}
+
+.savings-expand {
+    margin-top: 0.4rem;
+}
+
+.savings-expand summary {
+    cursor: pointer;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    padding: 0.3rem 0;
+    user-select: none;
+    list-style: none;       /* Firefox */
+}
+
+.savings-expand summary::-webkit-details-marker {
+    display: none;          /* Chrome / Safari / Edge */
+}
+
+.savings-expand summary::before {
+    content: '▶ ';
+    font-size: 0.7em;
+    vertical-align: middle;
+}
+
+.savings-expand[open] summary::before {
+    content: '▼ ';
+}
+
+.savings-expand summary:hover {
+    color: var(--text-main);
 }
 
 .recommendations-title {
@@ -2795,4 +3022,552 @@ textarea:focus {
 
 .usage-footer-premium a:hover::after {
     transform: scaleX(1);
+}
+
+/* ============================================
+   Export PDF Button
+   ============================================ */
+.export-pdf-btn {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.15), rgba(59, 130, 246, 0.15));
+    border-color: rgba(16, 185, 129, 0.4);
+    color: #10B981;
+    gap: 0.4rem;
+    display: inline-flex;
+    align-items: center;
+    position: relative;
+    overflow: hidden;
+    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.export-pdf-btn:hover {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.25), rgba(59, 130, 246, 0.25));
+    border-color: #10B981;
+    color: #34D399;
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.2);
+    transform: translateY(-1px);
+}
+
+.export-pdf-btn:active {
+    transform: translateY(0);
+}
+
+.export-pdf-btn.exporting {
+    opacity: 0.7;
+    cursor: wait;
+}
+
+.export-pdf-icon {
+    font-size: 1rem;
+    line-height: 1;
+}
+
+/* ============================================
+   Print / PDF Export Styles
+   ============================================ */
+@media print {
+    /* ---- Reset & page setup ---- */
+    @page {
+        size: A4 portrait;
+        margin: 15mm 12mm 18mm 12mm;
+    }
+
+    /* ---- Force light background so content is readable ---- */
+    :root {
+        --bg-color: #ffffff;
+        --card-bg: #f8fafc;
+        --text-main: #0f172a;
+        --text-muted: #475569;
+        --border: #cbd5e1;
+        --primary: #4f46e5;
+        --success: #059669;
+        --warning: #d97706;
+        --danger: #dc2626;
+        --glass: #f1f5f9;
+        --glass-border: #e2e8f0;
+    }
+
+    * {
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+        color-adjust: exact;
+    }
+
+    body {
+        background: #ffffff !important;
+        color: #0f172a !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        display: block !important;
+        font-size: 10pt;
+        line-height: 1.5;
+    }
+
+    /* ---- Hide UI chrome ---- */
+    header,
+    footer,
+    .tabs,
+    .tab-content,
+    .results-actions,
+    #share-link-container,
+    .soft-sell,
+    #scroll-to-top,
+    #newsletter-modal,
+    #feedback-modal,
+    #toast-container,
+    #loading,
+    #scan-input-container,
+    .landing-info,
+    #recent-scans-tab,
+    #release-notes-tab,
+    #local-usage-tab,
+    .github-stars-badge,
+    .github-stars-badge-footer {
+        display: none !important;
+    }
+
+    /* ---- Container: full width, no transitions ---- */
+    .container,
+    .container.expanded {
+        max-width: 100% !important;
+        width: 100% !important;
+        transition: none !important;
+        padding: 0 !important;
+        margin: 0 !important;
+    }
+
+    /* ---- Results area: always visible ---- */
+    #results-area {
+        display: block !important;
+        margin-top: 0 !important;
+    }
+
+    /* ---- PDF header banner ---- */
+    #results-area::before {
+        content: "InfraScan — Infrastructure Security Report";
+        display: block;
+        font-size: 18pt;
+        font-weight: 800;
+        color: #4f46e5;
+        border-bottom: 3px solid #4f46e5;
+        padding-bottom: 6pt;
+        margin-bottom: 14pt;
+        letter-spacing: -0.3px;
+    }
+
+    /* ---- Page breaks ---- */
+    .results-column,
+    .finding-card,
+    .grade-report-section,
+    .report-metadata {
+        page-break-inside: avoid;
+        break-inside: avoid;
+    }
+
+    .results-column {
+        page-break-before: auto;
+    }
+
+    /* ---- Layout: switch to single column for print ---- */
+    .results-grid-layout {
+        display: block !important;
+        gap: 0 !important;
+    }
+
+    .results-column {
+        margin-bottom: 1.5rem;
+        border: 1px solid #cbd5e1 !important;
+        background: #f8fafc !important;
+        border-radius: 0.5rem;
+        padding: 0.75rem !important;
+    }
+
+    /* ---- Typography adjustments ---- */
+    .stat-value {
+        color: #0f172a !important;
+        font-size: 1.4rem !important;
+    }
+
+    .stat-label {
+        color: #475569 !important;
+    }
+
+    .stat-card {
+        background: #f1f5f9 !important;
+        border-color: #cbd5e1 !important;
+    }
+
+    .stat-card.total {
+        background: linear-gradient(135deg, #f1f5f9, #eef2ff) !important;
+    }
+
+    .finding-card {
+        background: #f8fafc !important;
+        border-color: #cbd5e1 !important;
+        margin-bottom: 0.75rem;
+        padding: 1rem !important;
+    }
+
+    .finding-title {
+        color: #0f172a !important;
+    }
+
+    .finding-detail {
+        color: #475569 !important;
+    }
+
+    .code-block {
+        background: #f1f5f9 !important;
+        color: #1e293b !important;
+        border-color: #cbd5e1 !important;
+        font-size: 8pt !important;
+    }
+
+    /* ---- Grade cards ---- */
+    .grade-report-section {
+        background: #f8fafc !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 0.5rem;
+        padding: 1rem !important;
+        margin-bottom: 1.5rem;
+    }
+
+    .grade-card {
+        background: #f1f5f9 !important;
+        border: 1px solid #cbd5e1 !important;
+    }
+
+    .grade-letter {
+        color: #ffffff !important;
+        print-color-adjust: exact;
+    }
+
+    .grade-percentage {
+        color: #0f172a !important;
+    }
+
+    .grade-detail-label,
+    .grade-detail-value {
+        color: #475569 !important;
+    }
+
+    .section-title,
+    .column-title,
+    #results-area h2 {
+        color: #0f172a !important;
+    }
+
+    .column-title.cost {
+        color: #059669 !important;
+        border-bottom-color: #059669 !important;
+    }
+
+    .column-title.security {
+        color: #4f46e5 !important;
+        border-bottom-color: #4f46e5 !important;
+    }
+
+    /* ---- Report metadata ---- */
+    .report-metadata {
+        background: #f1f5f9 !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 0.5rem;
+        margin-bottom: 1.5rem;
+    }
+
+    .metadata-label {
+        color: #475569 !important;
+    }
+
+    .metadata-value,
+    .metadata-value a {
+        color: #0f172a !important;
+    }
+
+    /* ---- Summary grid ---- */
+    .summary-grid {
+        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important;
+    }
+
+    /* ---- Container findings: expand all accordion sections ---- */
+    .image-card-content,
+    .cve-list,
+    .cve-details {
+        display: block !important;
+    }
+
+    .image-card {
+        background: #f8fafc !important;
+        border: 1px solid #cbd5e1 !important;
+    }
+
+    .image-card-header {
+        cursor: default !important;
+    }
+
+    .expand-icon,
+    .severity-expand-icon,
+    .cve-expand-icon {
+        display: none !important;
+    }
+
+    /* ---- Severity badges stay colored ---- */
+    .severity-badge.Critical {
+        background: rgba(220, 38, 38, 0.15) !important;
+        color: #dc2626 !important;
+    }
+
+    .severity-badge.High {
+        background: rgba(239, 68, 68, 0.15) !important;
+        color: #ef4444 !important;
+    }
+
+    .severity-badge.Medium {
+        background: rgba(245, 158, 11, 0.15) !important;
+        color: #d97706 !important;
+    }
+
+    .severity-badge.Low {
+        background: rgba(148, 163, 184, 0.15) !important;
+        color: #64748b !important;
+    }
+
+    .severity-tag.critical-tag { color: #dc2626 !important; }
+    .severity-tag.high-tag     { color: #ef4444 !important; }
+    .severity-tag.medium-tag   { color: #d97706 !important; }
+    .severity-tag.low-tag      { color: #64748b !important; }
+
+    /* ---- Recommendations ---- */
+    .insights-row.has-savings {
+        grid-template-columns: 1fr !important;
+    }
+
+    .savings-panel {
+        background: #f0fdf4 !important;
+        border: 1px solid #86efac !important;
+    }
+
+    .savings-panel-amount { color: #15803d !important; }
+    .savings-panel-pct    { color: #374151 !important; }
+
+    .recommendations-section {
+        background: #f1f5f9 !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 0.5rem;
+        padding: 0.75rem !important;
+    }
+
+    .recommendations-title {
+        color: #0f172a !important;
+    }
+
+    .recommendations-list li {
+        color: #1e293b !important;
+    }
+
+    /* ---- Links ---- */
+    a {
+        color: #4f46e5 !important;
+        text-decoration: none;
+    }
+
+    /* ---- Empty states ---- */
+    .empty-state {
+        background: #f1f5f9 !important;
+        border-color: #cbd5e1 !important;
+        color: #475569 !important;
+    }
+
+    /* ---- PDF footer ---- */
+    #results-area::after {
+        content: "Generated by InfraScan — infrascan.soldevelo.com — " attr(data-scan-date);
+        display: block;
+        font-size: 8pt;
+        color: #94a3b8;
+        text-align: center;
+        margin-top: 2rem;
+        padding-top: 0.5rem;
+        border-top: 1px solid #e2e8f0;
+    }
+}
+
+/* ==========================================================================
+   Supported Projects Styles
+   ========================================================================== */
+
+/* Table Layout and Container */
+.projects-table-container {
+    overflow-x: auto;
+    border-radius: 0.75rem;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.01);
+    margin-top: 1.5rem;
+    margin-bottom: 1.5rem;
+}
+
+.projects-table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+    font-size: 0.95rem;
+}
+
+.projects-table th {
+    background: rgba(15, 23, 42, 0.6);
+    color: var(--text-muted);
+    font-weight: 600;
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid var(--border);
+    text-transform: uppercase;
+    font-size: 0.8rem;
+    letter-spacing: 0.05em;
+}
+
+.projects-table td {
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-main);
+    vertical-align: middle;
+}
+
+.projects-table tbody tr {
+    transition: background-color 0.2s ease;
+}
+
+.projects-table tbody tr:hover {
+    background-color: rgba(255, 255, 255, 0.02);
+}
+
+.projects-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+/* Project Name & Link styling */
+.project-name-cell {
+    font-weight: 600;
+    color: var(--text-main);
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.project-link {
+    color: var(--primary);
+    text-decoration: none;
+    transition: color 0.2s;
+}
+
+.project-link:hover {
+    color: var(--primary-hover);
+    text-decoration: underline;
+}
+
+/* Grade badges */
+.grade-badge-cell {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 50%;
+    font-weight: 700;
+    font-size: 1rem;
+    background-color: rgba(255, 255, 255, 0.1);
+    color: var(--text-main);
+}
+
+.grade-badge-cell.A {
+    background-color: rgba(16, 185, 129, 0.15);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.grade-badge-cell.B {
+    background-color: rgba(16, 185, 129, 0.1);
+    color: #a7f3d0;
+    border: 1px solid rgba(16, 185, 129, 0.2);
+}
+
+.grade-badge-cell.C {
+    background-color: rgba(245, 158, 11, 0.15);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.grade-badge-cell.D {
+    background-color: rgba(239, 68, 68, 0.15);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.grade-badge-cell.F {
+    background-color: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.grade-badge-cell.unknown {
+    background-color: rgba(148, 163, 184, 0.1);
+    color: var(--text-muted);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+/* Last scan link */
+.last-scan-link {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--primary);
+    text-decoration: none;
+    opacity: 0.75;
+    transition: opacity 0.2s ease, text-decoration 0.2s ease;
+    border-bottom: 1px solid transparent;
+}
+
+.last-scan-link:hover {
+    opacity: 1;
+    text-decoration: underline;
+    border-bottom-color: var(--primary);
+}
+
+/* Supported Projects Header & Filters */
+.supported-projects-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+    flex-wrap: wrap;
+}
+
+.projects-search-container {
+    position: relative;
+    max-width: 320px;
+    width: 100%;
+}
+
+.projects-search-input {
+    width: 100%;
+    padding: 0.6rem 1rem 0.6rem 2.25rem;
+    background-color: rgba(15, 23, 42, 0.6);
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+    color: var(--text-main);
+    font-size: 0.9rem;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.projects-search-input:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.1);
+    background-color: rgba(15, 23, 42, 0.8);
+}
+
+.projects-search-icon {
+    position: absolute;
+    left: 0.75rem;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    pointer-events: none;
 }

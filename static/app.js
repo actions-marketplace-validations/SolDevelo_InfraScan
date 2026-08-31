@@ -73,27 +73,84 @@ function initApp() {
 
         if (!data) return;
 
-        // Hide all web app specific UI parts
-        if (scanInputContainer) scanInputContainer.style.display = 'none';
-        if (document.querySelector('.tabs')) document.querySelector('.tabs').style.display = 'none';
-        if (landingInfo) landingInfo.style.display = 'none';
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        if (newsletterModal) newsletterModal.style.display = 'none';
-        if (feedbackModal) feedbackModal.style.display = 'none';
+        const isHostedReport = window.location.pathname.startsWith('/report/');
+
+        if (!isHostedReport) {
+            // Hide all web app specific UI parts for standalone CLI
+            if (scanInputContainer) scanInputContainer.style.display = 'none';
+            if (document.querySelector('.tabs')) document.querySelector('.tabs').style.display = 'none';
+            if (landingInfo) landingInfo.style.display = 'none';
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            if (newsletterModal) newsletterModal.style.display = 'none';
+            if (feedbackModal) feedbackModal.style.display = 'none';
+        } else {
+            if (scanInputContainer) scanInputContainer.classList.add('hidden');
+            if (landingInfo) landingInfo.classList.add('collapsed');
+        }
 
         const gradeReport = {
             overall: data.overall,
             cost: data.cost,
             security: data.security,
             container: data.container,
-            analysis: data.analysis
+            analysis: data.analysis,
+            metrics: data.metrics
         };
+
+        currentResults = data.results;
+        currentSummary = data.summary;
+        currentMetadata = data.metadata || {};
+        currentGradeReport = gradeReport;
 
         displayResults(data.results, data.summary, data.metadata, gradeReport);
 
+        // Setup PDF export for standalone mode
+        setupPdfExport();
+
         // Hide elements that don't make sense in standalone report
-        if (newScanBtn) newScanBtn.style.display = 'none';
-        if (shareBtn) shareBtn.style.display = 'none';
+        if (!isHostedReport) {
+            if (newScanBtn) newScanBtn.style.display = 'none';
+            if (shareBtn) shareBtn.style.display = 'none';
+        } else {
+            // We need currentScanId to be populated for sharing to work
+            const pathParts = window.location.pathname.split('/');
+            const lastPart = pathParts[pathParts.length - 1];
+            // Extract UUID from the last part (e.g. clean-repo-name-uuid)
+            const uuidMatch = lastPart.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            if (uuidMatch) {
+                currentScanId = uuidMatch[1];
+            }
+
+            // Register hosted-report button listeners (must happen before early return)
+            if (newScanBtn) {
+                newScanBtn.addEventListener('click', () => {
+                    window.location.href = '/';
+                });
+            }
+
+            if (shareBtn) {
+                shareBtn.addEventListener('click', () => {
+                    if (!currentScanId) return;
+                    let cleanRepo = 'report';
+                    if (currentMetadata && currentMetadata.repository_name) {
+                        cleanRepo = currentMetadata.repository_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'report';
+                    }
+                    const shareUrl = `${window.location.origin}/report/${cleanRepo}-${currentScanId}`;
+                    if (shareUrlInput) shareUrlInput.value = shareUrl;
+                    if (shareLinkContainer) shareLinkContainer.classList.remove('hidden');
+                    shareBtn.textContent = 'Results Shared';
+                });
+            }
+
+            if (copyShareBtn) {
+                copyShareBtn.addEventListener('click', () => {
+                    if (shareUrlInput) shareUrlInput.select();
+                    document.execCommand('copy');
+                    copyShareBtn.textContent = 'Copied!';
+                    setTimeout(() => { copyShareBtn.textContent = 'Copy'; }, 2000);
+                });
+            }
+        }
 
         // Ensure container is correctly styled for full-width report
         if (mainContainer) mainContainer.classList.add('expanded');
@@ -106,7 +163,7 @@ function initApp() {
     loadSharedResults();
 
     // Trigger Newsletter Modal after 3 seconds if not already closed
-    if (!localStorage.getItem('newsletter_closed') && !window.location.search.includes('scan_id')) {
+    if (!localStorage.getItem('newsletter_closed') && !window.location.search.includes('scan_id') && !window.location.pathname.startsWith('/report/')) {
         setTimeout(() => {
             if (newsletterModal) newsletterModal.classList.remove('hidden');
         }, 3000);
@@ -150,6 +207,54 @@ function initApp() {
         } catch (error) {
             console.error('Failed to check scanner status:', error);
         }
+    }
+
+    function setupPdfExport() {
+        const exportPdfBtn = document.getElementById('export-pdf-btn');
+        if (!exportPdfBtn) return;
+
+        // Remove old listener if any (to prevent doubles)
+        const newBtn = exportPdfBtn.cloneNode(true);
+        exportPdfBtn.parentNode.replaceChild(newBtn, exportPdfBtn);
+
+        newBtn.addEventListener('click', async () => {
+            if (!currentResults) return;
+
+            newBtn.classList.add('exporting');
+            newBtn.disabled = true;
+            newBtn.innerHTML = '<span class="export-pdf-icon">⏳</span> Preparing PDF...';
+
+            try {
+                const html = buildPdfDocument(
+                    currentResults,
+                    currentSummary,
+                    currentMetadata,
+                    currentGradeReport
+                );
+                const win = window.open('', '_blank', 'width=1050,height=820,scrollbars=yes,resizable=yes');
+                if (!win) {
+                    alert('Popup blocked! Please allow popups for this site to export PDF.');
+                    return;
+                }
+                win.document.open();
+                win.document.write(html);
+                win.document.close();
+                win.focus();
+
+                // Wait for fonts to load before printing for perfect rendering
+                if (win.document.fonts) {
+                    await win.document.fonts.ready;
+                }
+                win.print();
+            } catch (e) {
+                console.error('PDF generation error:', e);
+                alert('Could not generate PDF: ' + e.message);
+            } finally {
+                newBtn.classList.remove('exporting');
+                newBtn.disabled = false;
+                newBtn.innerHTML = '<span class="export-pdf-icon">⬇</span> Export PDF';
+            }
+        });
     }
 
     async function loadSharedResults() {
@@ -197,7 +302,8 @@ function initApp() {
                         cost: data.cost,
                         security: data.security,
                         container: data.container,
-                        analysis: data.analysis
+                        analysis: data.analysis,
+                        metrics: data.metrics
                     };
                 }
 
@@ -221,8 +327,9 @@ function initApp() {
 
     // Tab Switching
     tabs.forEach(tab => {
-        tab.addEventListener('click', () => {
+        tab.addEventListener('click', (e) => {
             const targetTab = tab.dataset.tab;
+            if (!targetTab) return; // Allow normal link navigation for non-tab buttons
 
             tabs.forEach(t => t.classList.remove('active'));
             tabContents.forEach(c => c.classList.remove('active'));
@@ -345,6 +452,11 @@ function initApp() {
             if (data.branches && data.branches.length > 0) {
                 if (branchSelect) {
                     branchSelect.innerHTML = data.branches.map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join('');
+                    // Pre-select the repository's actual default branch when available
+                    if (data.default_branch) {
+                        const defaultOption = branchSelect.querySelector(`option[value="${CSS.escape(data.default_branch)}"]`);
+                        if (defaultOption) defaultOption.selected = true;
+                    }
                 }
                 if (branchSelectionContainer) branchSelectionContainer.classList.remove('hidden');
             }
@@ -366,7 +478,11 @@ function initApp() {
 
         try {
             if (currentScanId) {
-                const shareUrl = `${window.location.origin}${window.location.pathname}?scan_id=${currentScanId}`;
+                let cleanRepo = "report";
+                if (currentMetadata && currentMetadata.repository_name) {
+                    cleanRepo = currentMetadata.repository_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || "report";
+                }
+                const shareUrl = `${window.location.origin}/report/${cleanRepo}-${currentScanId}`;
                 shareUrlInput.value = shareUrl;
                 shareLinkContainer.classList.remove('hidden');
                 shareBtn.textContent = 'Results Shared';
@@ -387,6 +503,7 @@ function initApp() {
                     security: currentGradeReport ? currentGradeReport.security : null,
                     container: currentGradeReport ? currentGradeReport.container : null,
                     analysis: currentGradeReport ? currentGradeReport.analysis : null,
+                    metrics: currentGradeReport ? currentGradeReport.metrics : null,
                     is_private: currentMetadata ? currentMetadata.is_private : false
                 })
             });
@@ -398,7 +515,7 @@ function initApp() {
             if (!response.ok) throw new Error(data.error || `Server error (${response.status})`);
 
             currentScanId = data.id;
-            const shareUrl = `${window.location.origin}${window.location.pathname}?scan_id=${data.id}`;
+            const shareUrl = data.share_url || `${window.location.origin}/report/${data.id}`;
             shareUrlInput.value = shareUrl;
             shareLinkContainer.classList.remove('hidden');
             shareBtn.textContent = 'Results Shared';
@@ -421,6 +538,10 @@ function initApp() {
     // New Scan Button
     if (newScanBtn) {
         newScanBtn.addEventListener('click', () => {
+            if (window.location.pathname.startsWith('/report/')) {
+                window.location.href = '/';
+                return;
+            }
             resultsArea.classList.add('hidden');
             if (scanInputContainer) scanInputContainer.classList.remove('hidden');
             if (landingInfo) landingInfo.classList.remove('collapsed');
@@ -445,6 +566,8 @@ function initApp() {
         });
     }
 
+    // Export PDF Button
+    setupPdfExport();
 
 
     function resetScanProgress() {
@@ -584,7 +707,8 @@ function initApp() {
                 cost: data.cost,
                 security: data.security,
                 container: data.container,
-                analysis: data.analysis
+                analysis: data.analysis,
+                metrics: data.metrics
             };
 
             displayResults(data.results, data.summary, data.metadata, currentGradeReport);
@@ -633,6 +757,7 @@ function initApp() {
                     security: data.security,
                     container: data.container,
                     analysis: data.analysis,
+                    metrics: data.metrics,
                     is_private: data.metadata ? data.metadata.is_private : false
                 })
             });
@@ -779,12 +904,16 @@ function initApp() {
 
         const recipientBadge = '';
 
-        const viewUrl = `${window.location.origin}${window.location.pathname}?scan_id=${scan.id}`;
+        let cleanRepo = "report";
+        if (scan.repository_name) {
+            cleanRepo = scan.repository_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || "report";
+        }
+        const viewUrl = `${window.location.origin}/report/${cleanRepo}-${scan.id}`;
 
         return `
         <div class="scan-history-card">
             <div class="scan-history-main">
-                <a class="scan-repo-name" href="${escapeHtml(scan.repository_url)}" target="_blank" rel="noopener noreferrer">
+                <a class="scan-repo-name" href="${viewUrl}" target="_blank">
                     <span class="scan-repo-icon">📦</span>${escapeHtml(scan.repository_name)}
                 </a>
                 <div class="scan-grades">
@@ -970,13 +1099,66 @@ function initApp() {
                     <strong>Problem:</strong> ${escapeHtml(first.description)}
                 </div>
                 ` : ''}
-                ${first.scanner === 'regex' ? `
-                <div class="finding-detail">
-                    <strong>Potential Savings:</strong> <span style="color: var(--success); font-weight: 600;">${escapeHtml(first.estimated_savings)}</span>
-                </div>` : ''}
-                <div class="finding-detail">
-                    <strong>Occurrences:</strong> ${fileCount} ${fileCount === 1 ? 'location' : 'locations'}
-                </div>
+                ${first.scanner === 'regex' ? (() => {
+                    // Aggregate savings across ALL occurrences of this rule
+                    const perFinding = currentGradeReport?.metrics?.savings_estimate?.per_finding || [];
+                    const allMatches = perFinding.filter(pf => pf.rule_id === first.rule_id);
+                    const totalLow  = allMatches.reduce((s, pf) => s + (pf.saving_low  || 0), 0);
+                    const totalHigh = allMatches.reduce((s, pf) => s + (pf.saving_high || 0), 0);
+                    const totalBefore = allMatches.reduce((s, pf) => s + (pf.before_usd || 0), 0);
+                    // For confidence: use lowest across all matches
+                    const confRank = { high: 2, medium: 1, low: 0 };
+                    const minConf = allMatches.reduce((c, pf) => {
+                        const r = confRank[pf.confidence] ?? 0;
+                        return r < confRank[c] ? pf.confidence : c;
+                    }, 'high');
+                    const confIcon = minConf === 'high' ? '🟢' : minConf === 'medium' ? '🟡' : '⚪';
+                    if (totalHigh > 0) {
+                        const fmt2 = n => `$${n.toFixed(2)}`;
+                        const savingStr = Math.abs(totalLow - totalHigh) < 0.01
+                            ? fmt2(totalLow)
+                            : `${fmt2(totalLow)} – ${fmt2(totalHigh)}`;
+                        const countNote = allMatches.length > 1 ? ` across ${allMatches.length} occurrences` : '';
+                        const assumptions = allMatches[0]?.assumptions?.join('; ') || '';
+                        let afterStr = '';
+                        if (totalBefore > 0) {
+                            const afterBest  = Math.max(0, totalBefore - totalHigh);
+                            const afterWorst = Math.max(0, totalBefore - totalLow);
+                            afterStr = Math.abs(afterBest - afterWorst) < 0.01
+                                ? fmt2(afterBest)
+                                : `${fmt2(afterBest)}–${fmt2(afterWorst)}`;
+                        }
+                        return `<div class="finding-detail">
+                            <strong>Estimated Saving:</strong>
+                            <span style="color:var(--success);font-weight:600;" title="${escapeHtml(assumptions)}">${savingStr}/mo ${confIcon}</span>${countNote}
+                            ${afterStr ? `<span style="color:var(--text-secondary);font-size:0.85em;margin-left:6px;">current: ${fmt2(totalBefore)} → after: ${afterStr}</span>` : ''}
+                        </div>`;
+                    }
+                    // Fall back to the static estimated_savings text — try to multiply by occurrence count
+                    const rawSavings = first.estimated_savings || '';
+                    let aggregatedSavings = rawSavings;
+                    if (fileCount > 1 && rawSavings) {
+                        // Match "$10-50" or "$10–50" or "$10-50+"
+                        const rangeMatch = rawSavings.match(/\$(\d+(?:\.\d+)?)\s*[-–]\s*\$?(\d+(?:\.\d+)?)\+?/);
+                        // Match single "$10" or "$10+"
+                        const singleMatch = !rangeMatch && rawSavings.match(/\$(\d+(?:\.\d+)?)\+?/);
+                        if (rangeMatch) {
+                            const lo = (parseFloat(rangeMatch[1]) * fileCount).toFixed(0);
+                            const hi = (parseFloat(rangeMatch[2]) * fileCount).toFixed(0);
+                            aggregatedSavings = `$${lo}–$${hi}/mo across ${fileCount} occurrences`;
+                        } else if (singleMatch) {
+                            const v = (parseFloat(singleMatch[1]) * fileCount).toFixed(0);
+                            aggregatedSavings = `$${v}+/mo across ${fileCount} occurrences`;
+                        }
+                    }
+                    return `<div class="finding-detail">
+                        <strong>Potential Savings:</strong> <span style="color: var(--success); font-weight: 600;">${escapeHtml(aggregatedSavings)}</span>
+                    </div>`;
+                })() : ''}
+                <details class="occurrences-expand">
+                    <summary class="finding-detail occurrences-summary">
+                        <strong>Occurrences:</strong> ${fileCount} ${fileCount === 1 ? 'location' : 'locations'}
+                    </summary>
                 <div class="occurrences-list">
                     ${findings.map(f => {
                 // Different display for different scanners
@@ -999,6 +1181,7 @@ function initApp() {
                         </div>
                     `}).join('')}
                 </div>
+                </details>
                 <div class="finding-detail">
                     <strong>Fix:</strong> <span>${linkifyUrls(first.remediation, 500)}</span>
                 </div>
@@ -1115,10 +1298,10 @@ function initApp() {
                                                         <span class="cve-expand-icon" id="${cveId}-icon">▼</span>
                                                     </div>
                                                     <div class="cve-details" id="${cveId}" style="display: none;">
-                                                        ${v.scanner === 'grype' && (v.full_description || v.description) ? `
+                                                        ${(v.full_description || v.description) ? `
                                                             <div class="cve-detail-section">
                                                                 <strong>Description:</strong>
-                                                                <p>${escapeHtml(v.full_description || v.description)}</p>
+                                                                <div class="markdown-rendered" style="margin-top: 8px; font-size: 0.85rem; line-height: 1.5;">${window.marked ? window.marked.parse(v.description || v.full_description) : escapeHtml(v.description || v.full_description)}</div>
                                                             </div>
                                                         ` : ''}
                                                         <div class="cve-detail-section">
@@ -1192,9 +1375,8 @@ function initApp() {
         const urlPattern = /(https?:\/\/[^\s<]+)/g;
         escaped = escaped.replace(urlPattern, (fullUrl) => {
             // Keep full URL for href
-            const displayUrl = maxLength && fullUrl.length > maxLength
-                ? fullUrl.substring(0, maxLength) + '...'
-                : fullUrl;
+            // Show full URL text (allow CSS to line-break long URLs)
+            const displayUrl = fullUrl;
             return `<a href="${fullUrl}" target="_blank" rel="noopener noreferrer" class="remediation-link">${displayUrl}</a>`;
         });
 
@@ -1284,6 +1466,67 @@ function initApp() {
         });
     }
 
+    function renderSavingsCard(est, trafficProfile) {
+        if (!est || (est.low_usd_month === 0 && est.high_usd_month === 0 && !est.total_infra_cost_usd_month)) return '';
+
+        const low  = est.low_usd_month  || 0;
+        const high = est.high_usd_month || 0;
+        const total = est.total_infra_cost_usd_month;
+        const pctLoTot = est.savings_pct_of_total_low;
+        const pctHiTot = est.savings_pct_of_total_high;
+        const pctLoDet = est.savings_pct_of_detectable_low;
+        const pctHiDet = est.savings_pct_of_detectable_high;
+        const provider = est.cost_provider || 'internal';
+        const profile  = trafficProfile || 'small';
+
+        const savingRange = low === high
+            ? `$${low.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`
+            : `$${low.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})} – $${high.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+
+        let pctLine = '';
+        if (pctLoTot != null && total) {
+            pctLine = `<span class="savings-pct">${pctLoTot}%–${pctHiTot}% of $${Math.round(total).toLocaleString()}/mo total infra cost</span>`;
+        } else if (pctLoDet != null) {
+            pctLine = `<span class="savings-pct">${pctLoDet}%–${pctHiDet}% of detectable resource cost</span>`;
+        }
+
+        // Top 3 findings by saving
+        const topFindings = (est.per_finding || [])
+            .filter(f => f.saving_high > 0)
+            .sort((a, b) => b.saving_high - a.saving_high)
+            .slice(0, 3);
+
+        const topRows = topFindings.map(f => {
+            const s = f.saving_low === f.saving_high
+                ? `$${f.saving_low.toFixed(2)}`
+                : `$${f.saving_low.toFixed(2)}–$${f.saving_high.toFixed(2)}`;
+            const fname = (f.file || '').split('/').pop().split('\\\\').pop();
+            const conf  = f.confidence === 'high' ? '🟢' : f.confidence === 'medium' ? '🟡' : '⚪';
+            return `<tr>
+                <td><code>${escapeHtml(f.rule_id || '')}</code></td>
+                <td>${escapeHtml(fname)}${f.line ? ':' + f.line : ''}</td>
+                <td style="color:var(--success);font-weight:600;">${s}/mo</td>
+                <td title="${escapeHtml((f.assumptions||[]).join('; '))}">${conf}</td>
+            </tr>`;
+        }).join('');
+
+        return `
+        <div class="savings-card">
+            <div class="savings-card-header">
+                <span class="savings-icon">💰</span>
+                <span class="savings-title">Estimated Monthly Savings</span>
+                <span class="savings-badge">${escapeHtml(provider)} · ${escapeHtml(profile)} profile</span>
+            </div>
+            <div class="savings-amount">${savingRange}<span class="savings-unit">/month</span></div>
+            ${pctLine ? `<div class="savings-pct-line">${pctLine}</div>` : ''}
+            ${topRows ? `
+            <table class="savings-table">
+                <thead><tr><th>Rule</th><th>Resource</th><th>Saving</th><th title="Confidence">Confidence</th></tr></thead>
+                <tbody>${topRows}</tbody>
+            </table>` : ''}
+        </div>`;
+    }
+
     function renderGradeReport(gradeReport) {
         if (!gradeReport || !gradeReport.overall) return '';
 
@@ -1313,7 +1556,7 @@ function initApp() {
             return explanations[title] || '';
         };
 
-        const renderGradeCard = (title, grade, icon) => {
+        const renderGradeCard = (title, grade, icon, extra = '') => {
             if (!grade) return '';
 
             // Context-aware label for violations
@@ -1348,33 +1591,161 @@ function initApp() {
                             ${grade.severity_breakdown.low > 0 ? `<span class="severity-tag low-tag">${grade.severity_breakdown.low} Low</span>` : ''}
                         </div>
                         ` : ''}
+                        ${extra}
                     </div>
                 </div>
             `;
         };
+        const singleScannerMode = gradeReport.metrics?.single_scanner_mode;
+        const recommendations = [...(gradeReport.analysis?.recommendations || [])];
+        const est = gradeReport.metrics?.savings_estimate;
 
-        const recommendations = gradeReport.analysis?.recommendations || [];
+        // Build savings panel: per-resource savings via exact block_file/block_line join
+        const savingsPanelHtml = (() => {
+            if (!est || (est.low_usd_month === 0 && est.high_usd_month === 0 && !est.total_infra_cost_usd_month)) return '';
+            const lo  = est.low_usd_month  || 0;
+            const hi  = est.high_usd_month || 0;
+            const tot = est.total_infra_cost_usd_month;
+            const fmt = n => `$${Math.round(n).toLocaleString('en-US')}`;
+            const savingStr = lo === hi ? fmt(lo) : `${fmt(lo)} – ${fmt(hi)}`;
+            const pctLo = est.savings_pct_of_total_low;
+            const pctHi = est.savings_pct_of_total_high;
+
+            // Group per_finding by block coords (new) or finding coords (old scans)
+            const findingsByBlock = {};
+            (est.per_finding || []).forEach(pf => {
+                const bf = pf.block_file != null ? pf.block_file : pf.file;
+                const bl = pf.block_line  != null ? pf.block_line  : pf.line;
+                const key = `${bf}::${bl}`;
+                if (!findingsByBlock[key]) findingsByBlock[key] = [];
+                findingsByBlock[key].push(pf);
+            });
+
+            // Attach per-resource savings and sort by savings desc
+            const resources = (gradeReport.metrics?.resource_costs || [])
+                .filter(r => r.total_usd_month > 0)
+                .map(r => {
+                    const matched = findingsByBlock[`${r.file}::${r.line}`] || [];
+                    // Spot savings (COST-012) apply to EC2 compute only, not attached
+                    // storage — cap at 90 % of resource cost so we don't imply the
+                    // instance is free even when EC2+EBS combined is $9 vs $8 saving.
+                    const hasSpot = matched.some(pf => pf.rule_id === 'COST-012');
+                    const cap = hasSpot ? r.total_usd_month * 0.90 : r.total_usd_month;
+                    const sLow  = Math.min(matched.reduce((s, pf) => s + pf.saving_low,  0), cap);
+                    const sHigh = Math.min(matched.reduce((s, pf) => s + pf.saving_high, 0), cap);
+                    return { ...r, savings_low: sLow, savings_high: sHigh };
+                })
+                .sort((a, b) => b.savings_high - a.savings_high || b.total_usd_month - a.total_usd_month);
+
+            const makeRow = r => {
+                const confLevel = r.confidence === 'high' ? 'high' : r.confidence === 'medium' ? 'medium' : 'low';
+                const confIcon  = confLevel === 'high' ? '🟢' : confLevel === 'medium' ? '🟡' : '⚪';
+                const confLabels = { high: 'High — price read directly from config', medium: 'Medium — partially inferred (variable reference or missing field)', low: 'Low — inferred from variable defaults or fallback estimate' };
+                const confTip = [confLabels[confLevel], ...(r.assumptions || [])].join('\n');
+                const conf = `<span title="${escapeHtml(confTip)}" style="cursor:help;">${confIcon}</span>`;
+                const fmtS = n => n < 1 ? `<$1` : `$${Math.round(n).toLocaleString('en-US')}`;
+                const sStr = r.savings_high > 0
+                    ? `<span style="color:var(--success);font-weight:600;">${
+                        r.savings_low === r.savings_high
+                          ? `${fmtS(r.savings_high)}/mo`
+                          : `${fmtS(r.savings_low)}–${fmtS(r.savings_high)}/mo`
+                      }</span>`
+                    : `<span style="color:var(--text-secondary);">–</span>`;
+                return `<tr>
+                    <td>${escapeHtml(r.resource_type.replace('aws_', ''))}</td>
+                    <td style="color:var(--text-secondary);">${escapeHtml(r.resource_name || (r.file||'').split('/').pop())}</td>
+                    <td>${sStr}</td>
+                    <td style="color:var(--text-secondary);">${fmt(r.total_usd_month)}/mo</td>
+                    <td>${conf}</td>
+                </tr>`;
+            };
+
+            // Columns: 20% type, 30% resource, 22% savings, 22% cost, 6% conf
+            const colgroup = `<colgroup>
+                <col style="width:20%"><col style="width:30%">
+                <col style="width:22%"><col style="width:22%"><col style="width:6%">
+            </colgroup>`;
+            const thead = `<thead><tr><th>Type</th><th>Resource</th><th>Savings</th><th>Cost</th><th title="Confidence">Conf.</th></tr></thead>`;
+
+            const top  = resources.slice(0, 3);
+            // In expanded section only show resources that have savings to review
+            const rest = resources.slice(3).filter(r => r.savings_high > 0);
+
+            return `
+            <div class="savings-panel">
+                <h3 class="savings-panel-title">💰 Cost Savings Estimate</h3>
+                <div class="savings-panel-amount">${savingStr}<span class="savings-panel-unit">/mo</span></div>
+                ${(pctLo != null && tot && pctHi < 99)
+                    ? `<div class="savings-panel-pct">${pctLo}%–${pctHi}% of ${fmt(tot)}/mo total infra cost</div>`
+                    : (tot ? `<div class="savings-panel-pct">vs. ${fmt(tot)}/mo measured infra cost <span title="Savings may exceed measured cost; pricing model covers ${(est.covered_resource_types||[]).length} resource types" style="cursor:help;">ⓘ</span></div>` : '')
+                }
+                ${top.length ? `
+                <table class="savings-table" style="margin-top:0.8rem;width:100%;">
+                    ${colgroup}${thead}
+                    <tbody>${top.map(makeRow).join('')}</tbody>
+                </table>` : ''}
+                ${rest.length ? `
+                <details class="savings-expand">
+                    <summary>${rest.length} more resource${rest.length !== 1 ? 's' : ''} with savings</summary>
+                    <table class="savings-table" style="width:100%;">
+                        ${colgroup}<tbody>${rest.map(makeRow).join('')}</tbody>
+                    </table>
+                </details>` : ''}
+                ${(() => {
+                    const total = est.total_block_count || 0;
+                    const covered = est.covered_block_count || 0;
+                    const unpriced = (est.uncovered_resource_types || [])
+                        .filter(t => !['aws_vpc','aws_subnet','aws_route_table','aws_route','aws_internet_gateway',
+                            'aws_security_group','aws_security_group_rule','aws_iam_role','aws_iam_policy',
+                            'aws_iam_role_policy','aws_iam_role_policy_attachment','aws_iam_instance_profile',
+                            'aws_network_acl','aws_network_acl_rule','aws_vpc_dhcp_options',
+                            'aws_vpc_dhcp_options_association','aws_main_route_table_association',
+                            'aws_route_table_association','aws_vpc_endpoint','aws_vpn_gateway',
+                            'aws_customer_gateway','aws_acm_certificate','aws_acm_certificate_validation',
+                            'aws_key_pair','aws_placement_group','aws_ssm_parameter','aws_secretsmanager_secret',
+                            'aws_secretsmanager_secret_version','aws_kms_key','aws_kms_alias',
+                            'aws_cloudwatch_log_subscription_filter'].includes(t));
+                    if (!total || covered >= total) return '';
+                    const unpriced3 = unpriced.slice(0,3).map(t => t.replace('aws_','')).join(', ');
+                    const more = unpriced.length > 3 ? ` +${unpriced.length - 3} more` : '';
+                    return `<div style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.5rem;">Priced ${covered} of ${total} resources${unpriced.length ? ` · potentially unpriced: ${unpriced3}${more}` : ''}</div>`;
+                })()}
+            </div>`;
+        })();
+
+        const hasSavings = savingsPanelHtml !== '';
+
+        // Only show recommendations panel when there are real actionable security alerts,
+        // not the generic fallback "no significant issues" placeholder.
+        const actionableRecs = recommendations.filter(r => !r.startsWith('✅'));
 
         return `
-            <div class="grade-report-section">
-                <h2 class="section-title">📊 Infrastructure Report Card</h2>
-                <div class="grade-cards-container">
-                    ${renderGradeCard('Overall Grade', gradeReport.overall, '🎯')}
-                    ${renderGradeCard('Cost Optimization', gradeReport.cost, '💰')}
-                    ${renderGradeCard('IaC Security', gradeReport.security, '🔒')}
-                    ${renderGradeCard('Container Security', gradeReport.container, '🐳')}
-                </div>
-                ${recommendations.length > 0 ? `
-                <div class="recommendations-section">
-                    <h3 class="recommendations-title">💡 Recommendations</h3>
-                    <ul class="recommendations-list">
-                        ${recommendations.map(rec => `<li>${escapeHtml(rec)}</li>`).join('')}
-                    </ul>
-                </div>
-                ` : ''}
-            </div>
-        `;
-    }
+           <div class="grade-report-section">
+               <h2 class="section-title">📊 Infrastructure Health Report</h2>
+
+               <div class="grade-cards-container">
+                   ${!singleScannerMode && gradeReport.overall
+                       ? renderGradeCard('Overall Grade', gradeReport.overall, '🎯')
+                       : ''}
+                   ${renderGradeCard('Cost Optimization', gradeReport.cost, '💰')}
+                   ${renderGradeCard('IaC Security', gradeReport.security, '🔒')}
+                   ${renderGradeCard('Container Security', gradeReport.container, '🐳')}
+               </div>
+
+               ${(actionableRecs.length > 0 || hasSavings) ? `
+               <div class="insights-row${actionableRecs.length > 0 && hasSavings ? ' has-savings' : ''}">
+                   ${actionableRecs.length > 0 ? `
+                   <div class="recommendations-section">
+                       <h3 class="recommendations-title">💡 Recommendations</h3>
+                       <ul class="recommendations-list">
+                           ${actionableRecs.map(rec => `<li>${escapeHtml(rec)}</li>`).join('')}
+                       </ul>
+                   </div>` : ''}
+                   ${hasSavings ? savingsPanelHtml : ''}
+               </div>` : ''}
+           </div>
+`       ;
+}
 
     submitFeedbackBtn.addEventListener('click', async () => {
         const review = feedbackReview.value.trim();
@@ -1519,6 +1890,16 @@ function initApp() {
                 subscribeBtn.innerHTML = '<span>✉️</span> Subscribe Now';
             }
         };
+    }
+
+    // Check for tab query parameter on page load
+    const urlParams = new URLSearchParams(window.location.search);
+    const tabParam = urlParams.get('tab');
+    if (tabParam) {
+        const targetTabBtn = document.querySelector(`.tab-btn[data-tab="${tabParam}"]`);
+        if (targetTabBtn) {
+            targetTabBtn.click();
+        }
     }
 }
 

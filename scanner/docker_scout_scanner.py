@@ -17,13 +17,14 @@ import re
 import subprocess
 from typing import List, Dict, Any, Tuple, Optional
 
-
+from scanner.base import Scanner, ScanResult
 from scanner.image_utils import (
     find_compose_files, 
     extract_images_from_compose, 
     find_kubernetes_files,
     extract_images_from_kubernetes,
-    perform_all_logins
+    perform_all_logins,
+    filter_container_files
 )
 
 # ============================================================================
@@ -162,7 +163,8 @@ def create_finding_dict(
     image: str,
     cvss_score: Any = 'N/A',
     package_type: str = 'unknown',
-    occurrences: int = 1
+    occurrences: int = 1,
+    **kwargs
 ) -> Dict[str, Any]:
     """
     Create a normalized finding dictionary.
@@ -170,7 +172,7 @@ def create_finding_dict(
     Returns:
         Finding dictionary in internal format
     """
-    short_desc = f"{description[:200]}..." if len(description) > 200 else description
+    
     
     # Build base remediation for package update
     base_remediation = (
@@ -186,13 +188,49 @@ def create_finding_dict(
     remediation = base_remediation
     if image_recommendation:
         remediation = f"{base_remediation}. {image_recommendation}"
+        
+    # Create a professional Markdown description — skip info already visible in table columns
+    if fix_version:
+        client_description = f"**Recommended Action:** Update the `{package_name}` package to version `{fix_version}` to patch this vulnerability.\n\n"
+    else:
+        client_description = "**Recommended Action:** Currently, there is no official patch. Consider monitoring for future updates or mitigating exposure.\n\n"
+
+    client_description += "**Risk Metrics:**\n"
+    if cvss_score != 'N/A':
+        client_description += f"- **CVSS Score:** `{cvss_score}`\n"
+    if kwargs.get('cvss_vector') and kwargs.get('cvss_vector') != 'N/A':
+        client_description += f"- **CVSS Vector:** `{kwargs.get('cvss_vector')}`\n"
+    if kwargs.get('epss_score'):
+        epss_pct = float(kwargs.get('epss_percentile', 0)) * 100
+        client_description += f"- **EPSS Probability:** `{kwargs.get('epss_score')}` ({epss_pct:.1f}% percentile)\n"
+    if kwargs.get('cwes'):
+        cwe_str = ", ".join([f"`{c}`" for c in kwargs.get('cwes', []) if c])
+        if cwe_str:
+            client_description += f"- **Weaknesses (CWE):** {cwe_str}\n"
+
+    client_description += "\n**Technical Details:**\n"
+    tech_desc = description.strip()
+    if tech_desc and tech_desc != 'No description available':
+        if tech_desc.startswith('#') or '```' in tech_desc:
+            client_description += f"{tech_desc}\n"
+        else:
+            client_description += f"> {tech_desc}\n"
+    else:
+        client_description += "> No detailed technical description provided by the scanner.\n"
+
+    refs = kwargs.get('references', [])
+    if refs:
+        client_description += "\n**References:**\n"
+        clean_refs = [r.get('url') if isinstance(r, dict) else str(r) for r in refs]
+        for ref in [r for r in clean_refs if r][:3]:
+            client_description += f"- [{ref}]({ref})\n"
     
     return {
         'file': file_path,
         'rule_id': rule_id,
         'rule_name': f"Vulnerability in {package_name}",
         'severity': severity,
-        'description': short_desc,
+        'description': client_description,
         'full_description': description,
         'remediation': remediation,
         'estimated_savings': f"Security risk mitigation ({severity})",
@@ -211,14 +249,6 @@ def create_finding_dict(
 # ============================================================================
 # Docker CLI Helpers
 # ============================================================================
-
-def is_docker_scout_available() -> bool:
-    """Check if Docker Scout is installed and available."""
-    try:
-        return run_command(["docker-scout", "version"], timeout=5).returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, PermissionError, OSError):
-        return False
-
 
 def check_image_exists(image: str) -> bool:
     """Check if a Docker image exists locally."""
@@ -245,103 +275,142 @@ def cleanup_image(image: str) -> None:
 # Main Scanning Functions
 # ============================================================================
 
-def run_docker_scout_scan(directory_path: str) -> Tuple[List[Dict[str, Any]], List[str], bool]:
-    """
-    Run Docker Scout scan on Docker Compose files and images in a directory.
-    
-    Args:
-        directory_path: Path to directory containing Docker files
-    
-    Returns:
-        Tuple of (findings, extra_recommendations, auth_failed):
-        - findings: List of vulnerability findings in normalized format
-        - extra_recommendations: List of additional recommendations
-        - auth_failed: True if the scan failed due to missing Docker Hub credentials
-    """
-    if not is_docker_scout_available():
-        raise ImportError(
-            "Docker Scout is not installed. Install it with: curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh | sh -s --"
-        )
-    
-    findings = []
-    extra_recommendations = []
-    auth_failed = False
-    scanned_images = set()  # Cache to avoid scanning same image multiple times
-    images_to_cleanup = set()  # Track images pulled during scan for cleanup
-    
-    # Check if cleanup is enabled (default: yes)
-    cleanup_enabled = os.getenv('CLEANUP_SCANNED_IMAGES', 'true').lower() == 'true'
-    
-    # Find Docker Compose files
-    compose_files = find_compose_files(directory_path)
-    # Find Kubernetes files
-    k8s_files = find_kubernetes_files(directory_path)
-    
-    if not compose_files and not k8s_files:
-        return findings, extra_recommendations, False
-    
-    print(f"Found {len(compose_files)} Docker Compose file(s) and {len(k8s_files)} Kubernetes file(s) to scan")
-    
-    # Collect ALL images from ALL files first
-    all_images_map = {} # image -> source_file
-    for compose_file in compose_files:
-        images = extract_images_from_compose(compose_file)
-        for image in images:
-            if image not in all_images_map:
-                all_images_map[image] = compose_file
-                
-    for k8s_file in k8s_files:
-        images = extract_images_from_kubernetes(k8s_file)
-        for image in images:
-            if image not in all_images_map:
-                all_images_map[image] = k8s_file
-    
-    # Authenticate with registries (collecting all unique images first)
-    if all_images_map:
-        perform_all_logins(list(all_images_map.keys()))
-    
-    # Scan collected images
-    for image, compose_file in all_images_map.items():
-        # Check if image exists locally before scanning
-        image_existed_before = check_image_exists(image)
-        
-        print(f"Scanning image: {image}")
-        
-        try:
-            image_findings, image_auth_failed = scan_image(image, compose_file, directory_path)
-            findings.extend(image_findings)
-            
-            if image_auth_failed:
-                auth_failed = True
-            
-            if image_findings:
-                print(f"  Found {len(image_findings)} vulnerabilities in {image}")
-            elif not image_auth_failed:
-                print(f"  No vulnerabilities found or image unavailable: {image}")
+class DockerScoutScanner(Scanner):
+    """Docker Scout container vulnerability scanner."""
 
-            recommendation = get_image_recommendation(image)
-            if recommendation and recommendation not in extra_recommendations:
-                extra_recommendations.append(recommendation)
-                print(f"  Added recommendation for Bitnami image: {image}")
-            
-            # Track for cleanup if image was pulled during scan and cleanup is enabled
-            if cleanup_enabled and not image_existed_before and check_image_exists(image):
-                images_to_cleanup.add(image)
-                
-        except Exception as e:
-            print(f"Warning: Failed to scan image {image}: {e}")
-            continue
-    
-    # Cleanup images that were pulled during scan
-    if cleanup_enabled and images_to_cleanup:
-        print(f"\nCleaning up {len(images_to_cleanup)} image(s) pulled during scan...")
-        for image in images_to_cleanup:
+    name = "docker-scout"
+
+    # Extended-regex patterns (used by the CI skip-if-no-match check via grep -E).
+    TRIGGER_PATTERNS = [
+        r"(^|/)Dockerfile(\.[^/]+)?$",
+        r"(^|/)docker-compose[^/]*\.ya?ml$",
+        r"(^|/)compose\.ya?ml$",
+    ]
+    CI_SEVERITY_LIMITS = {
+        "critical": None,
+        "high":     10,
+        "medium":   0,   # container MEDIUM CVEs are base-image noise
+        "low":      0,
+        "info":     0,
+    }
+
+    def is_available(self) -> bool:
+        try:
+            return run_command(["docker-scout", "version"], timeout=5).returncode == 0
+        except (FileNotFoundError, subprocess.TimeoutExpired, PermissionError, OSError):
+            return False
+
+    def scan(self, directory_path: str, files: Optional[List[str]] = None, **options) -> ScanResult:
+        """
+        Run Docker Scout scan on Docker Compose files and images in a directory or specific files.
+
+        Args:
+            directory_path: Path to directory containing Docker files
+            files: Optional list of specific files to scan
+
+        Returns:
+            ScanResult with normalized findings. `auth_failed` is True if the scan
+            failed due to missing Docker Hub credentials.
+        """
+        if not self.is_available():
+            raise ImportError(
+                "Docker Scout is not installed. Install it with: curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh | sh -s --"
+            )
+
+        findings = []
+        extra_recommendations = []
+        auth_failed = False
+        images_to_cleanup = set()  # Track images pulled during scan for cleanup
+
+        # Check if cleanup is enabled (default: yes)
+        cleanup_enabled = os.getenv('CLEANUP_SCANNED_IMAGES', 'true').lower() == 'true'
+
+        if files:
+            compose_files, k8s_files = filter_container_files(files)
+        else:
+            # Find Docker Compose files
+            compose_files = find_compose_files(directory_path)
+            # Find Kubernetes files
+            k8s_files = find_kubernetes_files(directory_path)
+        if not compose_files and not k8s_files:
+            return ScanResult()
+
+        if compose_files:
+            print("[INFO] Found Docker Compose files:")
+            for file in compose_files:
+                print(f"  - {os.path.relpath(file, directory_path)}")
+
+        if k8s_files:
+            print("[INFO] Found Kubernetes files:")
+            for file in k8s_files:
+                print(f"  - {os.path.relpath(file, directory_path)}")
+
+        # Collect ALL images from ALL files first
+        all_images_map = {} # image -> source_file
+        for compose_file in compose_files:
+            images = extract_images_from_compose(compose_file)
+            for image in images:
+                if image not in all_images_map:
+                    all_images_map[image] = compose_file
+
+        for k8s_file in k8s_files:
+            images = extract_images_from_kubernetes(k8s_file)
+            for image in images:
+                if image not in all_images_map:
+                    all_images_map[image] = k8s_file
+
+        # Authenticate with registries (collecting all unique images first)
+        if all_images_map:
+            perform_all_logins(list(all_images_map.keys()))
+
+        # Scan collected images
+        for image, compose_file in all_images_map.items():
+            # Check if image exists locally before scanning
+            image_existed_before = check_image_exists(image)
+
+            relative_file = os.path.relpath(compose_file, directory_path)
+
+            print(
+                f"[INFO] Scanning image '{image}' "
+                f"from file: {os.path.relpath(compose_file, directory_path)}"
+            )
+            print(f"  Source file: {relative_file}")
+
             try:
-                cleanup_image(image)
+                image_findings, image_auth_failed = scan_image(image, compose_file, directory_path)
+                findings.extend(image_findings)
+
+                if image_auth_failed:
+                    auth_failed = True
+
+                if image_findings:
+                    print(f"  Found {len(image_findings)} vulnerabilities in {image}")
+                elif not image_auth_failed:
+                    print(f"  No vulnerabilities found or image unavailable: {image}")
+
+                recommendation = get_image_recommendation(image)
+                if recommendation and recommendation not in extra_recommendations:
+                    extra_recommendations.append(recommendation)
+                    print(f"  Added recommendation for Bitnami image: {image}")
+
+                # Track for cleanup if image was pulled during scan and cleanup is enabled
+                if cleanup_enabled and not image_existed_before and check_image_exists(image):
+                    images_to_cleanup.add(image)
+
             except Exception as e:
-                print(f"Warning: Failed to cleanup image {image}: {e}")
-    
-    return findings, extra_recommendations, auth_failed
+                print(f"Warning: Failed to scan image {image}: {e}")
+                continue
+
+        # Cleanup images that were pulled during scan
+        if cleanup_enabled and images_to_cleanup:
+            print(f"\nCleaning up {len(images_to_cleanup)} image(s) pulled during scan...")
+            for image in images_to_cleanup:
+                try:
+                    cleanup_image(image)
+                except Exception as e:
+                    print(f"Warning: Failed to cleanup image {image}: {e}")
+
+        return ScanResult(findings=findings, extra_recommendations=extra_recommendations, auth_failed=auth_failed)
 
 
 def scan_image(image: str, compose_file: str, base_path: str) -> Tuple[List[Dict[str, Any]], bool]:
@@ -440,12 +509,21 @@ def parse_sarif_format(sarif_data: Dict[str, Any], image: str, compose_file: str
     
     try:
         for run in sarif_data.get('runs', []):
+            rules_dict = {r.get('id'): r for r in run.get('tool', {}).get('driver', {}).get('rules', [])}
+            
             for result in run.get('results', []):
                 # Extract basic info
                 rule_id = result.get('ruleId', 'UNKNOWN')
                 level = result.get('level', 'warning')
                 message = result.get('message', {}).get('text', 'No description available')
                 properties = result.get('properties', {})
+                rule_def = rules_dict.get(rule_id, {})
+                rule_props = rule_def.get('properties', {})
+                
+                # Check if there is a richer description in the rule definition
+                rich_desc = rule_def.get('help', {}).get('markdown') or rule_def.get('help', {}).get('text') or rule_def.get('fullDescription', {}).get('text')
+                if rich_desc and len(rich_desc) > len(message):
+                    message = rich_desc
                 
                 # Map SARIF level to severity
                 severity = {'error': 'High', 'warning': 'Medium', 'note': 'Low', 'none': 'Info'}.get(level, 'Medium')
@@ -475,15 +553,21 @@ def parse_sarif_format(sarif_data: Dict[str, Any], image: str, compose_file: str
                     message
                 )
                 
-                # Extract CVSS score
-                cvss = properties.get('cvss', {})
-                cvss_score = cvss.get('baseScore') or properties.get('cvssScore', 'N/A') if isinstance(cvss, dict) else 'N/A'
+                # Extract CVSS score and vector
+                cvss = properties.get('cvss', {}) or rule_props.get('cvss', {})
+                cvss_score = cvss.get('baseScore') or cvss.get('score') or properties.get('cvssScore', 'N/A') if isinstance(cvss, dict) else 'N/A'
+                cvss_vector = cvss.get('vectorString') or cvss.get('vector', 'N/A') if isinstance(cvss, dict) else 'N/A'
+                
+                # Extract CWEs
+                tags = rule_props.get('tags', [])
+                cwes = [t for t in tags if str(t).startswith('CWE')]
                 
                 # Build finding
                 file_path = os.path.relpath(compose_file, base_path) if compose_file and base_path else compose_file
                 findings.append(create_finding_dict(
                     file_path, rule_id, package_name, package_version,
-                    severity, message, fix_version, image, cvss_score
+                    severity, message, fix_version, image, cvss_score,
+                    cvss_vector=cvss_vector, cwes=cwes
                 ))
     
     except Exception as e:
@@ -621,16 +705,29 @@ def normalize_docker_scout_finding(vuln: Dict[str, Any], package: Dict[str, Any]
     severity_map = {'CRITICAL': 'Critical', 'HIGH': 'High', 'MEDIUM': 'Medium', 'LOW': 'Low', 'NEGLIGIBLE': 'Info', 'UNSPECIFIED': 'Info', 'UNKNOWN': 'Info'}
     normalized_severity = severity_map.get(severity_raw.upper(), 'Info')
     
-    # Extract CVSS score
-    cvss_score = vuln.get('cvss', {})
-    cvss_base = cvss_score.get('baseScore') or cvss_score.get('score', 'N/A') if isinstance(cvss_score, dict) else 'N/A'
+    # Extract CVSS score and vector
+    cvss_score_data = vuln.get('cvss', {})
+    cvss_base = cvss_score_data.get('baseScore') or cvss_score_data.get('score', 'N/A') if isinstance(cvss_score_data, dict) else 'N/A'
+    cvss_vector = cvss_score_data.get('vectorString') or cvss_score_data.get('vector', 'N/A') if isinstance(cvss_score_data, dict) else 'N/A'
+    
+    # Extract EPSS and CWE
+    epss_score = vuln.get('epss', {}).get('score')
+    epss_percentile = vuln.get('epss', {}).get('percentile')
+    
+    cwes = vuln.get('cwe', [])
+    if cwes and isinstance(cwes[0], dict):
+        cwes = [c.get('id', '') for c in cwes if isinstance(c, dict)]
+        
+    references = vuln.get('links', [])
     
     # Build finding
     file_path = os.path.relpath(compose_file, base_path) if compose_file and base_path else compose_file
     return create_finding_dict(
         file_path, cve_id, package_name, package_version,
         normalized_severity, description, fix_version, image,
-        cvss_base, package_type, count
+        cvss_base, package_type, count,
+        cvss_vector=cvss_vector, epss_score=epss_score, epss_percentile=epss_percentile,
+        cwes=cwes, references=references
     )
 
 

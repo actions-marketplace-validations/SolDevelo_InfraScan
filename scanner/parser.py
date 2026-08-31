@@ -1,9 +1,68 @@
 import os
 import re
 from rules.definitions import check_rules
-from scanner.checkov_scanner import is_checkov_available, run_checkov_scan
-from scanner.docker_scout_scanner import is_docker_scout_available, run_docker_scout_scan
-from scanner.grype_scanner import is_grype_available, run_grype_scan
+
+DEFAULT_EXCLUDED_DIRS = {
+    ".git", ".terraform", ".terragrunt-cache",
+    "scripts", "node_modules", "__pycache__",
+}
+
+
+def is_root_module(directory_path: str) -> bool:
+    """Return True if *directory_path* looks like a deployable Terraform root module.
+
+    A cost-eligible Terraform directory has at least one of:
+    - A ``provider "..." { }`` block declaration (not a resource-level provider attribute)
+    - A ``terraform { backend "..." { } }`` block (state backend = deployed environment)
+    - A ``resource "..." "..." { }`` block (module-style project)
+
+    Sub-module libraries typically have only ``terraform { required_providers {} }``
+    which is intentionally *not* matched here.
+    """
+    import glob as _glob_mod
+    for tf_file in _glob_mod.glob(os.path.join(directory_path, "*.tf")):
+        try:
+            # Prefer HCL parsing for robust top-level block detection.
+            try:
+                import hcl2  # noqa: PLC0415
+                with open(tf_file, encoding='utf-8', errors='replace') as fh:
+                    data = hcl2.load(fh)
+                # Top-level provider blocks make this a root module.
+                if data.get("provider"):
+                    return True
+                # Top-level terraform block with backend makes this a root module.
+                for tf_block in data.get("terraform", []):
+                    if isinstance(tf_block, dict) and tf_block.get("backend"):
+                        return True
+                # Module-style directories with resources are also cost-eligible.
+                if data.get("resource"):
+                    return True
+            except Exception:
+                # Fall back to regex heuristics for files hcl2 cannot parse.
+                pass
+
+            with open(tf_file, encoding='utf-8', errors='replace') as fh:
+                content = fh.read()
+            # provider "aws" { — top-level provider declaration
+            if re.search(r'^\s*provider\s+"[^"]+"\s*\{', content, re.MULTILINE):
+                return True
+            # terraform { ... backend "..." { — contains a backend config
+            if re.search(r'^\s*terraform\s*\{', content, re.MULTILINE):
+                if re.search(r'^\s*backend\s+"', content, re.MULTILINE):
+                    return True
+            # Module-style directories with resources are also cost-eligible.
+            if re.search(r'^\s*resource\s+"[^"]+"\s+"[^"]+"\s*\{', content, re.MULTILINE):
+                return True
+        except Exception:
+            pass
+    return False
+from scanner.checkov_scanner import CheckovScanner
+from scanner.docker_scout_scanner import DockerScoutScanner
+from scanner.grype_scanner import GrypeScanner
+
+CHECKOV_SCANNER = CheckovScanner()
+DOCKER_SCOUT_SCANNER = DockerScoutScanner()
+GRYPE_SCANNER = GrypeScanner()
 
 # Get container scanner preference from environment
 def get_container_scanner():
@@ -14,78 +73,178 @@ def is_container_scanner_available():
     """Check if the configured container scanner is available."""
     scanner = get_container_scanner()
     if scanner == 'grype':
-        return is_grype_available()
+        return GRYPE_SCANNER.is_available()
     else:  # docker-scout (default)
-        return is_docker_scout_available()
+        return DOCKER_SCOUT_SCANNER.is_available()
 
-def detect_framework(path: str) -> str:
+def detect_all_frameworks(path: str = None, files: list = None) -> list:
     """
-    Detect the IaC framework used in the directory.
+    Detect ALL IaC frameworks present in the directory or list of files.
+    Returns a list of detected frameworks.
+    
+    Returns:
+    - List of detected frameworks (e.g., ['terraform', 'kubernetes', 'ansible'])
+    """
+    detected = []
+    
+    scan_files = []
+    if files:
+        scan_files = files
+    elif path:
+        for root, dirs, f_list in os.walk(path):
+            for file in f_list:
+                scan_files.append(os.path.join(root, file))
+    
+    tf_files = 0
+    k8s_files = 0
+    cfn_files = 0
+    helm_files = 0
+    ansible_files = 0
+    
+    for full_path in scan_files:
+        file = os.path.basename(full_path)
+        if file.endswith('.tf'):
+            tf_files += 1
+        elif file == 'Chart.yaml' or file == 'Chart.yml':
+            helm_files += 1
+        elif file.endswith(('.yml', '.yaml')):
+            try:
+                with open(full_path, 'r', encoding='utf-8') as f:
+                    head = f.read(1024)
+                    if 'apiVersion:' in head and 'kind:' in head:
+                        k8s_files += 1
+                    elif 'AWSTemplateFormatVersion' in head:
+                        cfn_files += 1
+                    elif ('hosts:' in head or '- hosts:' in head) and ('tasks:' in head or 'roles:' in head or 'play' in head):
+                        ansible_files += 1
+            except Exception:
+                continue
+    
+    # Build list of detected frameworks
+    if tf_files > 0:
+        detected.append('terraform')
+    if k8s_files > 0:
+        detected.append('kubernetes')
+    if cfn_files > 0:
+        detected.append('cloudformation')
+    if helm_files > 0:
+        detected.append('helm')
+    if ansible_files > 0:
+        detected.append('ansible')
+    
+    return detected if detected else ['all']
+
+def detect_framework(path: str = None, files: list = None) -> str:
+    """
+    Detect the IaC framework used in the directory or list of files.
     
     Returns:
     - 'terraform' (default)
     - 'kubernetes'
     - 'cloudformation'
     - 'helm'
+    - 'ansible'
+    - 'all' (when multiple frameworks are detected, or fallback for Docker/secrets/actions/etc.)
     """
     tf_files = 0
     k8s_files = 0
     cfn_files = 0
+    helm_files = 0
+    ansible_files = 0
     
-    for root, dirs, files in os.walk(path):
-        for file in files:
-            if file.endswith('.tf'):
-                tf_files += 1
-            elif file.endswith(('.yml', '.yaml')):
-                # Check file content for better detection
-                try:
-                    full_path = os.path.join(root, file)
-                    with open(full_path, 'r', encoding='utf-8') as f:
-                        head = f.read(1024)
-                        if 'apiVersion:' in head and 'kind:' in head:
-                            k8s_files += 1
-                        elif 'AWSTemplateFormatVersion' in head:
-                            cfn_files += 1
-                except Exception:
-                    continue
+    scan_files = []
+    if files:
+        scan_files = files
+    elif path:
+        for root, dirs, f_list in os.walk(path):
+            for file in f_list:
+                scan_files.append(os.path.join(root, file))
     
-    if k8s_files > tf_files and k8s_files > cfn_files:
+    for full_path in scan_files:
+        file = os.path.basename(full_path)
+        if file.endswith('.tf'):
+            tf_files += 1
+        elif file == 'Chart.yaml' or file == 'Chart.yml':
+            helm_files += 1
+        elif file.endswith(('.yml', '.yaml')):
+            # Check file content for better detection
+            try:
+                with open(full_path, 'r', encoding='utf-8') as f:
+                    head = f.read(1024)
+                    if 'apiVersion:' in head and 'kind:' in head:
+                        k8s_files += 1
+                    elif 'AWSTemplateFormatVersion' in head:
+                        cfn_files += 1
+                    elif ('hosts:' in head or '- hosts:' in head) and ('tasks:' in head or 'roles:' in head or 'play' in head):
+                        # Ansible playbook detection
+                        ansible_files += 1
+            except Exception:
+                continue
+    
+    # Count how many frameworks were detected
+    framework_count = sum([1 for x in [tf_files, k8s_files, cfn_files, helm_files, ansible_files] if x > 0])
+    
+    # If multiple frameworks detected - return 'all' for comprehensive scanning
+    if framework_count > 1:
+        return 'all'
+    
+    # If only one framework - return the specific one
+    if ansible_files > 0:
+        return 'ansible'
+    if k8s_files > 0:
         return 'kubernetes'
-    if cfn_files > tf_files:
+    if cfn_files > 0:
         return 'cloudformation'
+    if helm_files > 0:
+        return 'helm'
+    if tf_files > 0:
+        return 'terraform'
     
-    return 'terraform'
+    return 'all'
 
-def count_resources(path, framework='terraform'):
+def count_resources(path=None, framework='terraform', files=None):
     """
     Count total resources in IaC files.
     
     Args:
         path: Directory path to scan
         framework: IaC framework type
+        files: Optional list of specific files to scan
         
     Returns:
         Number of resources found
     """
     resource_count = 0
     
-    if framework == 'terraform':
-        for root, dirs, files in os.walk(path):
-            for file in files:
-                if file.endswith('.tf'):
-                    try:
-                        full_path = os.path.join(root, file)
-                        with open(full_path, 'r', encoding='utf-8') as f:
-                            content = f.read()
-                            # Count resource blocks: resource "type" "name" {
-                            pattern = r'^\s*resource\s+"[^"]+"\s+"[^"]+"'
-                            matches = re.findall(pattern, content, re.MULTILINE)
-                            resource_count += len(matches)
-                    except Exception:
-                        continue
-    elif framework == 'kubernetes':
+    scan_files = []
+    if files:
+        scan_files = files
+    elif path:
+        for root, dirs, f_list in os.walk(path):
+            for file in f_list:
+                scan_files.append(os.path.join(root, file))
+
+    if framework in ('terraform', 'all'):
+        for full_path in scan_files:
+            if full_path.endswith('.tf'):
+                try:
+                    with open(full_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                        # Count resource blocks: resource "type" "name" {
+                        pattern = r'^\s*resource\s+"[^"]+"\s+"[^"]+"'
+                        matches = re.findall(pattern, content, re.MULTILINE)
+                        resource_count += len(matches)
+                except Exception:
+                    continue
+                    
+    if framework in ('kubernetes', 'all'):
         from scanner.image_utils import find_kubernetes_files
-        k8s_files = find_kubernetes_files(path)
+        if files:
+            k8s_files = [f for f in files if f.endswith(('.yml', '.yaml'))]
+            # Further filter for K8s content if needed, but find_kubernetes_files usually does that
+        else:
+            k8s_files = find_kubernetes_files(path)
+            
         for k8s_file in k8s_files:
             try:
                 import yaml
@@ -96,10 +255,96 @@ def count_resources(path, framework='terraform'):
                             resource_count += 1
             except Exception:
                 continue
+                
+    if framework in ('containers', 'all'):
+        from scanner.image_utils import find_compose_files
+        if files:
+            from scanner.image_utils import filter_container_files
+            compose_files, _ = filter_container_files(files)
+        else:
+            compose_files = find_compose_files(path)
+            
+        for compose_file in compose_files:
+            try:
+                import yaml
+                with open(compose_file, 'r', encoding='utf-8') as f:
+                    compose_data = yaml.safe_load(f)
+                    if compose_data and isinstance(compose_data, dict) and 'services' in compose_data:
+                        services = compose_data['services']
+                        if isinstance(services, dict):
+                            resource_count += len(services)
+            except Exception:
+                continue
+    
+    if framework in ('ansible', 'all'):
+        import yaml
+        scan_files_ansible = []
+        if files:
+            scan_files_ansible = [f for f in files if f.endswith(('.yml', '.yaml'))]
+        else:
+            for root, dirs, f_list in os.walk(path):
+                for file in f_list:
+                    if file.endswith(('.yml', '.yaml')):
+                        scan_files_ansible.append(os.path.join(root, file))
+        
+        for ansible_file in scan_files_ansible:
+            try:
+                with open(ansible_file, 'r', encoding='utf-8') as f:
+                    # Count plays and tasks in Ansible playbooks
+                    docs = yaml.safe_load_all(f)
+                    for doc in docs:
+                        if doc and isinstance(doc, list):
+                            # Ansible playbooks are lists of plays
+                            for play in doc:
+                                if isinstance(play, dict):
+                                    # Count tasks in each play
+                                    if 'tasks' in play and isinstance(play['tasks'], list):
+                                        resource_count += len(play['tasks'])
+                                    # Count handlers in each play
+                                    if 'handlers' in play and isinstance(play['handlers'], list):
+                                        resource_count += len(play['handlers'])
+                        elif doc and isinstance(doc, dict) and 'tasks' in doc:
+                            # Single play format
+                            if isinstance(doc['tasks'], list):
+                                resource_count += len(doc['tasks'])
+                            if 'handlers' in doc and isinstance(doc['handlers'], list):
+                                resource_count += len(doc['handlers'])
+            except Exception:
+                continue
     
     return resource_count
 
-def scan_directory(path, scanner_type='regex', framework='terraform', download_external_modules=False):
+def resolve_included_paths(base_path, included_paths):
+    """
+    Resolve a list of files and directories into a list of individual files to scan.
+    """
+    resolved_files = []
+    
+    # Valid file extensions/names for scanning
+    valid_extensions = ('.tf', '.yml', '.yaml', '.json', 'Dockerfile')
+    compose_patterns = ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml')
+    
+    for path_item in included_paths:
+        full_path = os.path.join(base_path, path_item) if not os.path.isabs(path_item) else path_item
+        
+        if not os.path.exists(full_path):
+            raise FileNotFoundError(f"Path '{path_item}' does not exist.")
+            
+        if os.path.isfile(full_path):
+            # Check if it's a valid file we can scan
+            is_valid = full_path.endswith(valid_extensions) or any(p in os.path.basename(full_path) for p in compose_patterns)
+            if not is_valid:
+                 raise ValueError(f"File '{path_item}' is not a recognized IaC or container file for scanning.")
+            resolved_files.append(full_path)
+        elif os.path.isdir(full_path):
+            for root, dirs, files in os.walk(full_path):
+                for file in files:
+                    if file.endswith(valid_extensions) or file.startswith('docker-compose') or file.startswith('compose'):
+                        resolved_files.append(os.path.join(root, file))
+    
+    return list(set(resolved_files))
+
+def scan_directory(path, scanner_type='regex', framework='terraform', download_external_modules=False, included_paths=None):
     """
     Scan a directory for IaC issues.
     
@@ -112,9 +357,10 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
             - 'comprehensive': All scanners (regex + Checkov + containers)
         framework: IaC framework type (terraform, kubernetes, cloudformation, auto)
         download_external_modules: Whether to download external modules
+        included_paths: Optional list of specific files or directories to scan
     
     Returns:
-        Tuple of (findings_list, resource_count)
+        Tuple of (findings_list, resource_count, extra_recommendations)
     """
     results = []
     
@@ -139,95 +385,178 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
     # Use set to avoid duplicates
     active_scanners = set(normalized_scanners)
     
+    # Resolve included paths if provided
+    resolved_files = None
+    if included_paths:
+        resolved_files = resolve_included_paths(path, included_paths)
+        if not resolved_files:
+            print(f"Warning: No valid files found in included paths: {included_paths}")
+            return [], 0, []
+
     # Auto-detect framework if needed
-    if framework == 'auto' or not framework:
-        framework = detect_framework(path)
-        print(f"Detected framework: {framework}")
+    if framework == 'smart' or framework == 'auto' or not framework:
+        all_frameworks = detect_all_frameworks(path, files=resolved_files)
+        
+        # For 'smart' mode: detect all frameworks and use 'all' if multiple are found
+        if framework == 'smart':
+            if len(all_frameworks) > 1:
+                framework = 'all'
+                print(f"[i] Multiple IaC frameworks detected: {', '.join(all_frameworks)}")
+                print("[i] Scanning all frameworks for comprehensive coverage")
+            else:
+                framework = all_frameworks[0] if all_frameworks else 'all'
+                print(f"[i] Detected framework: {framework}")
+        else:
+            # For 'auto' mode: traditional behavior - pick the dominant one
+            # Don't use detect_framework() directly as it returns 'all' for multiple frameworks
+            # Instead, manually pick the dominant one
+            framework_counts = {
+                'terraform': 0,
+                'kubernetes': 0,
+                'ansible': 0,
+                'cloudformation': 0,
+                'helm': 0
+            }
+            for fw in all_frameworks:
+                framework_counts[fw] = 1
+            
+            # Pick the one that was detected (or first one if tie)
+            dominant = max(all_frameworks, key=lambda x: (framework_counts[x], all_frameworks.index(x)), default='all')
+            framework = dominant
+            print(f"Detected framework: {framework}")
+            
+            # Show warning if multiple frameworks exist but only one is being scanned
+            if len(all_frameworks) > 1:
+                ignored = [f for f in all_frameworks if f != framework]
+                print(f"[!] WARNING: Detected {len(all_frameworks)} framework types: {', '.join(all_frameworks)}")
+                print(f"[!] Only scanning: {framework}")
+                print(f"[!] Ignored: {', '.join(ignored)}")
+                print("[!] To scan all frameworks, use: --framework all")
 
     # Count resources for reporting
-    resource_count = count_resources(path, framework)
+    resource_count = count_resources(path, framework, files=resolved_files)
+    # Log discovered files
+    if resolved_files:
+        print("Files passed to Checkov:")
+        for file in resolved_files:
+            print(f"  - {os.path.relpath(file, path)}")
     
     # Run cost-focused regex scanner
     if 'regex' in active_scanners:
         # Run regex-based scanner
         all_files = []
-        for root, dirs, files in os.walk(path):
-            for file in files:
-                if file.endswith(".tf"):
-                    full_path = os.path.join(root, file)
-                    all_files.append(full_path)
+        if resolved_files:
+            all_files = [f for f in resolved_files if f.endswith(".tf")]
+        else:
+            for root, dirs, files in os.walk(path):
+                for file in files:
+                    if file.endswith(".tf"):
+                        full_path = os.path.join(root, file)
+                        all_files.append(full_path)
+
+        def _is_cost_eligible_dir(dir_path: str) -> bool:
+            """True when a directory should participate in COST-* scanning.
+
+            Mirrors the estimator scope: skip excluded/hidden path segments,
+            then require a root Terraform module.
+            """
+            rel = os.path.relpath(dir_path, path)
+            parts = [p for p in rel.split(os.sep) if p and p != "."]
+            if any(p in DEFAULT_EXCLUDED_DIRS or p.startswith(".") for p in parts):
+                return False
+            return is_root_module(dir_path)
         
-        # Scan all files and collect results
+        # Scan all files and collect file-level rule results.
+        # Security rules run everywhere; COST-* rules are restricted to
+        # cost-eligible directories only.
+        _root_cache: dict = {}
         for file_path in all_files:
+            print(f"[INFO] Scanning Terraform file: {os.path.relpath(file_path, path)}")
+            dir_path = os.path.dirname(file_path)
+            if dir_path not in _root_cache:
+                _root_cache[dir_path] = _is_cost_eligible_dir(dir_path)
             file_results = scan_file(file_path)
             if file_results:
+                if not _root_cache[dir_path]:
+                    file_results = [r for r in file_results if not str(r.get('rule_id', '')).startswith('COST-')]
                 results.extend(file_results)
         
-        # Run directory-level checks (for InverseRegexRules)
+        # Run directory-level checks (InverseRegex / CompoundInverse).
+        # Non-cost directory checks run across all files; COST-* directory checks
+        # run only within cost-eligible module directories.
         from rules.definitions import RULES
-        results.extend(scan_directory_level(path, all_files, RULES))
+        non_cost_rules = [r for r in RULES if not str(getattr(r, 'id', '')).startswith('COST-')]
+        cost_rules = [r for r in RULES if str(getattr(r, 'id', '')).startswith('COST-')]
+
+        if non_cost_rules:
+            results.extend(scan_directory_level(path, all_files, non_cost_rules))
+
+        eligible_dirs = sorted({os.path.dirname(f) for f in all_files if _root_cache.get(os.path.dirname(f), False)})
+        for dir_path in eligible_dirs:
+            dir_files = [f for f in all_files if os.path.dirname(f) == dir_path]
+            if dir_files and cost_rules:
+                results.extend(scan_directory_level(dir_path, dir_files, cost_rules))
     
     # Run IaC security scanner (Checkov)
     if 'checkov' in active_scanners:
-        if is_checkov_available():
+        if CHECKOV_SCANNER.is_available():
             try:
-                checkov_results = run_checkov_scan(
-                    path, 
-                    framework, 
-                    download_external_modules=download_external_modules
+                if resolved_files:
+                    print("[INFO] Files passed to Checkov:")
+                    for file in resolved_files:
+                        print(f"  - {os.path.relpath(file, path)}")
+                checkov_result = CHECKOV_SCANNER.scan(
+                    path,
+                    files=resolved_files,
+                    framework=framework,
+                    download_external_modules=download_external_modules,
                 )
-                # Add scanner tag to distinguish sources
-                for result in checkov_results:
-                    result['scanner'] = 'checkov'
-                results.extend(checkov_results)
+                results.extend(checkov_result.findings)
             except Exception as e:
                 print(f"Warning: Checkov scan failed: {e}")
         else:
             print("Warning: Checkov is not installed. Install with: pip install checkov")
-    
+
     # Run container security scanner (Docker Scout or Grype based on config)
     extra_recommendations = []  # Track extra recommendations from container scanner
     if 'containers' in active_scanners:
         container_scanner = get_container_scanner()
-        
+
         if container_scanner == 'grype':
-            if is_grype_available():
+            if GRYPE_SCANNER.is_available():
                 try:
-                    from scanner.grype_scanner import run_grype_scan
-                    grype_results = run_grype_scan(path)
-                    # Add scanner tag
-                    for result in grype_results:
-                        result['scanner'] = 'grype'
-                    results.extend(grype_results)
+                    grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
+                    results.extend(grype_result.findings)
                 except Exception as e:
                     print(f"Warning: Grype scan failed: {e}")
             else:
                 print("Warning: Grype is not installed. See https://github.com/anchore/grype for installation")
         else:  # docker-scout (default)
-            if is_docker_scout_available():
+            if DOCKER_SCOUT_SCANNER.is_available():
                 try:
-                    scout_results, scout_recommendations, auth_failed = run_docker_scout_scan(path)
-                    
-                    if auth_failed and is_grype_available() and not scout_results:
+                    scout_result = DOCKER_SCOUT_SCANNER.scan(path, files=resolved_files)
+
+                    if scout_result.auth_failed and GRYPE_SCANNER.is_available() and not scout_result.findings:
                         print("\n[i] Falling back to Grype scanner (no Docker Hub login detected)...")
                         try:
-                            from scanner.grype_scanner import run_grype_scan
-                            grype_results = run_grype_scan(path)
-                            # Add scanner tag
-                            for result in grype_results:
-                                result['scanner'] = 'grype'
-                            results.extend(grype_results)
-                            print(f"    Grype scan completed with {len(grype_results)} findings.")
+                            grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
+                            results.extend(grype_result.findings)
+                            print(f"    Grype scan completed with {len(grype_result.findings)} findings.")
                         except Exception as grype_e:
                             print(f"    Grype fallback failed: {grype_e}")
                     else:
-                        # Add scanner tag
-                        for result in scout_results:
-                            result['scanner'] = 'docker-scout'
-                        results.extend(scout_results)
-                        extra_recommendations.extend(scout_recommendations)
+                        results.extend(scout_result.findings)
+                        extra_recommendations.extend(scout_result.extra_recommendations)
                 except Exception as e:
                     print(f"Warning: Docker Scout scan failed: {e}")
+            elif GRYPE_SCANNER.is_available():
+                print("\n[i] Docker Scout is not installed, falling back to Grype scanner...")
+                try:
+                    grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
+                    results.extend(grype_result.findings)
+                    print(f"    Grype scan completed with {len(grype_result.findings)} findings.")
+                except Exception as grype_e:
+                    print(f"    Grype fallback failed: {grype_e}")
             else:
                 print("Warning: Docker Scout is not installed. See https://docs.docker.com/scout/ for installation")
     
@@ -282,7 +611,7 @@ def scan_directory_level(directory, file_paths, rules):
     Returns:
         List of findings
     """
-    from rules.definitions import InverseRegexRule
+    from rules.definitions import InverseRegexRule, CompoundInverseRule
     findings = []
     
     # Read all files into a dictionary to keep track of content per file
@@ -334,5 +663,37 @@ def scan_directory_level(directory, file_paths, rules):
                                         "match_content": line.strip()
                                     })
                                     break
-    
+        elif isinstance(rule, CompoundInverseRule):
+            # All required_patterns must be present AND absent_pattern must be missing.
+            absent_found = bool(re.search(rule.absent_pattern, all_content, re.MULTILINE | re.DOTALL))
+            if absent_found:
+                continue
+            all_required = all(
+                re.search(p, all_content, re.MULTILINE | re.DOTALL)
+                for p in rule.required_patterns
+            )
+            if not all_required:
+                continue
+            # Conditions met — attach the finding to the first file matching any required pattern.
+            for filepath, content in file_contents.items():
+                for p in rule.required_patterns:
+                    resource_match = re.search(p, content, re.MULTILINE | re.DOTALL)
+                    if resource_match:
+                        for i, line in enumerate(content.splitlines()):
+                            if re.search(p, line):
+                                findings.append({
+                                    "file": filepath,
+                                    "rule_id": rule.id,
+                                    "rule_name": rule.name,
+                                    "severity": rule.severity,
+                                    "description": rule.description,
+                                    "remediation": rule.remediation,
+                                    "estimated_savings": rule.estimated_savings,
+                                    "line": i + 1,
+                                    "match_content": line.strip()
+                                })
+                                break
+                        break
+                break
+
     return findings
