@@ -10,6 +10,8 @@ from collections import defaultdict
 from dataclasses import dataclass, asdict
 from typing import Callable, Dict, List, Optional
 
+from scanner.epss import epss_sort_value, format_epss
+
 logger = logging.getLogger(__name__)
 
 # ── Pricing ───────────────────────────────────────────────────────────────────
@@ -276,9 +278,10 @@ def extract_all_blocks(scan_path: str) -> Dict[str, List[dict]]:
     Returns a dict keyed by resource_type, each value being a list of blocks.
     """
     from scanner.parser import DEFAULT_EXCLUDED_DIRS, is_root_module
+    from scanner.paths import walk
 
     blocks: Dict[str, List[dict]] = {}
-    for root, dirs, files in os.walk(scan_path):
+    for root, dirs, files in walk(scan_path):
         dirs[:] = [d for d in dirs if d not in DEFAULT_EXCLUDED_DIRS and not d.startswith('.')]
         tf_files = [f for f in files if f.endswith(".tf")]
         if not tf_files:
@@ -2491,12 +2494,41 @@ def _fmt_usd(n: float) -> str:
     return f"${n:,.0f}"
 
 
+def _unscanned_images_md(report_dict: dict, detailed: bool = False) -> List[str]:
+    """Warn that some container images couldn't be scanned.
+
+    A failed pull contributes zero findings, which otherwise looks exactly
+    like a clean image and flatters the Containers grade -- so say so
+    wherever the grade is shown. *detailed* adds a per-image reason table
+    (step summary); the PR comment gets a one-line version.
+    """
+    meta = report_dict.get("metadata", {})
+    unscanned = meta.get("unscanned_images") or []
+    if not unscanned:
+        return []
+    total = meta.get("container_images_total") or len(unscanned)
+    head = (f"> ⚠️ **{len(unscanned)} of {total} container images could not be scanned** "
+            f"— their vulnerabilities are not included, so container findings and grade are incomplete.")
+    if not detailed:
+        names = ", ".join(f"`{u.get('image', '?')}`" for u in unscanned[:5])
+        more = f" (+{len(unscanned) - 5} more)" if len(unscanned) > 5 else ""
+        return [head, f"> {names}{more}", ""]
+    rows = ["| Image | Referenced in | Reason |", "|---|---|---|"]
+    for u in unscanned[:50]:
+        reason = " ".join(str(u.get("reason", "")).split()).replace("|", "\u2502")[:160]
+        rows.append(f"| `{u.get('image', '?')}` | {u.get('file', '')} | {reason} |")
+    if len(unscanned) > 50:
+        rows.append(f"| _… and {len(unscanned) - 50} more_ | | |")
+    return [head, ""] + rows + [""]
+
+
 def _findings_section_md(
     title: str,
     findings: List[dict],
     limit: Optional[int],
     always_expanded: bool = False,
     total: Optional[int] = None,
+    render_html_details: bool = True,
 ) -> List[str]:
     """
     Render a list of findings as a Markdown section.
@@ -2506,7 +2538,14 @@ def _findings_section_md(
     *limit* controls how many rows appear; None = all.  0 = omit entirely.
     *total* is the untruncated count (shown in the header as "X of Y").
     Rows beyond the limit are replaced with "… and N more — see full report".
+
+    *render_html_details* controls whether collapsed sections use a raw
+    <details>/<summary> wrapper. Some renderers (Bitbucket's PR/report
+    Markdown) don't pass through HTML, so pass False there -- the section is
+    rendered fully expanded instead, same as always_expanded=True.
     """
+    if not render_html_details:
+        always_expanded = True
     if limit == 0 or not findings:
         return []
 
@@ -2517,13 +2556,21 @@ def _findings_section_md(
     for f in shown:
         sev  = f.get("severity", "").upper()
         rid  = f.get("rule_id") or f.get("check_id", "")
-        fname = os.path.basename(f.get("file", "") or f.get("image", ""))
+        epss = format_epss(f)
+        if epss:
+            rid = f"{rid} ({epss})"
+        fname = f.get("file", "") or f.get("image", "")
         line_n = f.get("line", "")
         loc = f"{fname}:{line_n}" if line_n else fname
         raw_desc = f.get("description", f.get("name", ""))
         # Normalise: collapse whitespace/newlines, escape pipe (table breaker)
         desc = " ".join(raw_desc.replace("\r", "").replace("\n", " ").split())
         desc = desc.replace("|", "\u2502")[:90]
+        if f.get("scanner") == "osv-scanner":
+            rid = _dependency_md_text(rid)
+            loc = _dependency_md_text(loc)
+            desc = _dependency_finding_description(f)
+
         rows.append(f"| {sev} | {rid} | {loc} | {desc} |")
 
     table = [
@@ -2558,9 +2605,14 @@ def format_ci_summary_md(
     ci_limits: Optional[Dict[str, Dict[str, Optional[int]]]] = None,
     baseline: Optional[dict] = None,
     run_url: str = "",
+    render_html_details: bool = True,
+    tips: bool = False,
 ) -> str:
     """
-    Return GitHub-flavoured Markdown for the GitHub Actions step summary.
+    Return Markdown for the GitHub Actions step summary (render_html_details=False
+    drops the collapsible sections, for renderers without raw HTML; Bitbucket
+    Code Insights doesn't render Markdown at all and has its own plain-text
+    _report_details_text). With *tips*, it ends with a line about InfraScan Cloud.
 
     Security-first layout:
       1. Grade overview (always visible)
@@ -2576,6 +2628,10 @@ def format_ci_summary_md(
     defaults when not supplied.
 
     *baseline* is a previously saved report_dict used to compute deltas.
+
+    *render_html_details* — set False for renderers that don't support raw
+    HTML (e.g. Bitbucket): collapsed sections render fully expanded instead
+    of inside <details>/<summary>.
     """
     _DEFAULT_LIMITS: Dict[str, Optional[int]] = {
         "critical": None, "high": None, "medium": 10, "low": 0, "info": 0,
@@ -2589,6 +2645,7 @@ def format_ci_summary_md(
     cost_g  = report_dict.get("cost", {})
     sec_g   = report_dict.get("security", {})
     cont_g  = report_dict.get("container", {})
+    dep_g   = report_dict.get("dependencies")
     findings = report_dict.get("findings", {})
     metrics  = report_dict.get("metrics", {})
     savings  = metrics.get("savings_estimate", {})
@@ -2608,15 +2665,20 @@ def format_ci_summary_md(
         if bd.get("high"):     parts.append(f"{bd['high']} high")
         if bd.get("medium"):   parts.append(f"{bd['medium']} medium")
         detail = ", ".join(parts) if parts else "clean"
+        if g.get("cap_reason"):
+            detail += f" · _{g['cap_reason']}_"
         grade_rows.append(f"| {name} | **{letter}** ({pct}%) | {detail} |")
 
     _grade_row("Overall",   overall)
     _grade_row("Security",  sec_g)
     _grade_row("Cost",      cost_g)
     _grade_row("Containers", cont_g)
+    _grade_row("Dependencies", dep_g)
 
     if grade_rows:
         lines += ["| Category | Grade | Findings |", "|---|---|---|"] + grade_rows + [""]
+    lines += _unscanned_images_md(report_dict, detailed=True)
+    lines += _dependency_coverage_md(report_dict, detailed=True)
 
     # ── 2. Infrastructure cost / baseline delta ──────────────────────────────
     total_cost_early = savings.get("total_infra_cost_usd_month")
@@ -2643,8 +2705,11 @@ def format_ci_summary_md(
 
     # ── 3 & 4. Security + container findings by severity ─────────────────────
     all_sec  = list(findings.get("security", []))
-    all_cont = list(findings.get("container", []))
+    # Within a severity, the CVEs most likely to be exploited (EPSS) first, so
+    # the per-severity caps below keep those
+    all_cont = sorted(findings.get("container", []), key=epss_sort_value)
     all_cost = list(findings.get("cost", []))
+    all_dep  = list(findings.get("dependencies", []))
 
     def _by_sev(lst: List[dict], sev: str) -> List[dict]:
         return [f for f in lst if f.get("severity", "").lower() == sev]
@@ -2652,16 +2717,19 @@ def format_ci_summary_md(
     sec_lim  = _limits("security")
     cont_lim = _limits("container")
     cost_lim = _limits("cost")
+    dep_lim  = _limits("dependencies")
 
     # CRITICAL — always expanded, all sources
     crit_all = (
         _by_sev(all_sec, "critical") +
         _by_sev(all_cont, "critical") +
-        _by_sev(all_cost, "critical")
+        _by_sev(all_cost, "critical") +
+        _by_sev(all_dep, "critical")
     )
     if crit_all:
         lines += _findings_section_md("CRITICAL findings", crit_all,
-                                       limit=None, always_expanded=True)
+                                       limit=None, always_expanded=True,
+                                       render_html_details=render_html_details)
     else:
         lines += ["✅ No critical findings", ""]
 
@@ -2669,20 +2737,29 @@ def format_ci_summary_md(
     high_sec_all  = _by_sev(all_sec, "high")
     high_cont_all = _by_sev(all_cont, "high")
     high_cost_all = _by_sev(all_cost, "high")
-    total_high = len(high_sec_all) + len(high_cont_all) + len(high_cost_all)
+    high_dep_all = _by_sev(all_dep, "high")
+    total_high = (
+        len(high_sec_all)
+        + len(high_cont_all)
+        + len(high_cost_all)
+        + len(high_dep_all)
+    )
     high_sec_lim  = sec_lim.get("high")
     high_cont_lim = cont_lim.get("high")
     high_cost_lim = cost_lim.get("high")
+    high_dep_lim = dep_lim.get("high")
     high_all = (
         (high_sec_all  if high_sec_lim  is None else high_sec_all[:high_sec_lim]) +
         (high_cont_all if high_cont_lim is None else high_cont_all[:high_cont_lim]) +
-        (high_cost_all if high_cost_lim is None else high_cost_all[:high_cost_lim])
+        (high_cost_all if high_cost_lim is None else high_cost_all[:high_cost_lim]) +
+        (high_dep_all if high_dep_lim is None else high_dep_all[:high_dep_lim])
     )
     if high_all:
         lines += _findings_section_md("HIGH findings", high_all,
                                        limit=len(high_all),
                                        always_expanded=False,
-                                       total=total_high)
+                                       total=total_high,
+                                       render_html_details=render_html_details)
 
     # MEDIUM — collapsed; containers omitted when limit=0
     med_sec_all  = _by_sev(all_sec, "medium")
@@ -2692,15 +2769,24 @@ def format_ci_summary_md(
     med_sec  = med_sec_all[:sec_lim.get("medium") or 0]
     med_cont = med_cont_all[:(med_cont_limit or 0)]
     med_cost = med_cost_all[:cost_lim.get("medium") or 0]
-    total_med = len(med_sec_all) + len(med_cont_all) + len(med_cost_all)
+    med_dep_all = _by_sev(all_dep, "medium")
+    med_dep = med_dep_all[:dep_lim.get("medium")]
 
-    shown_med = med_sec + med_cont + med_cost
+    total_med = (
+        len(med_sec_all)
+        + len(med_cont_all)
+        + len(med_cost_all)
+        + len(med_dep_all)
+    )
+
+    shown_med = med_sec + med_cont + med_cost + med_dep
     if shown_med:
         lines += _findings_section_md("MEDIUM findings",
                                        shown_med,
                                        limit=len(shown_med),
                                        always_expanded=False,
-                                       total=total_med)
+                                       total=total_med,
+                                       render_html_details=render_html_details)
     if med_cont_limit == 0 and med_cont_all:
         lines += [f"_ℹ️ {len(med_cont_all)} container MEDIUM CVEs omitted "
                   f"\u2014 see full HTML report._", ""]
@@ -2730,19 +2816,143 @@ def format_ci_summary_md(
             s_hi   = pf.get("saving_high", 0)
             rid    = pf.get("rule_id", "")
             rname  = rule_names.get(rid, "")
-            fname  = os.path.basename(pf.get("file", ""))
+            fname  = pf.get("file", "")
             line_n = pf.get("line", "")
             s_str  = _fmt_usd(s_lo) if s_lo == s_hi else f"{_fmt_usd(s_lo)}–{_fmt_usd(s_hi)}"
             rows_md.append(f"| {rid} | {rname} | {fname}:{line_n} | {s_str} |")
-        lines += [
-            "<details>",
-            f"<summary>Cost savings opportunities: {saving_str}/mo</summary>",
-            "",
-        ] + rows_md + ["", "</details>", ""]
+        if render_html_details:
+            lines += [
+                "<details>",
+                f"<summary>Cost savings opportunities: {saving_str}/mo</summary>",
+                "",
+            ] + rows_md + ["", "</details>", ""]
+        else:
+            lines += [f"**Cost savings opportunities: {saving_str}/mo**", ""] + rows_md + [""]
 
     # no run_url link in step summary — you're already on the run page
 
+    # Off by default, so only callers that opt in (the CLI's step summary) show it
+    if tips:
+        from reporter.cloud_tip import TIP_LINK_TEXT, TIP_TEXT, cloud_url
+        lines += ["", f"<sub>{TIP_TEXT}: [{TIP_LINK_TEXT}]({cloud_url('github-summary')})</sub>"]
+
     return "\n".join(lines)
+
+
+def finding_key(f: dict) -> tuple:
+    """Return a stable finding identity across scans."""
+    rule_id = f.get("rule_id") or f.get("check_id", "")
+    file_path = f.get("file", "")
+
+    if f.get("scanner") == "osv-scanner":
+        return (
+            rule_id,
+            file_path,
+            f.get("package", ""),
+        )
+
+    return rule_id, file_path
+
+
+def baseline_finding_keys(baseline: dict) -> set:
+    """Return finding identities from a baseline report."""
+    findings = (baseline or {}).get("findings", {})
+
+    categories = (
+        "security",
+        "container",
+        "cost",
+        "dependencies",
+    )
+
+    return {
+        finding_key(finding)
+        for category in categories
+        for finding in findings.get(category, [])
+    }
+
+
+def _dependency_md_text(value) -> str:
+    """Escape untrusted dependency data for Markdown reports."""
+    from html import escape
+
+    text = " ".join(str(value or "").split())
+    text = escape(text, quote=True)
+
+    for char in "|`[]*_\\~!":
+        text = text.replace(char, f"&#{ord(char)};")
+
+    return text
+
+
+def _dependency_finding_description(finding: dict) -> str:
+    """Format dependency package and version information."""
+    package = finding.get("package", "Unknown")
+    installed = finding.get("package_version", "Unknown")
+    fixed = finding.get("fix_version") or "N/A"
+
+    return _dependency_md_text(
+        f"{package} | Installed: {installed} | Fixed: {fixed}"
+    )
+
+
+def _dependency_coverage_md(
+    report_dict: dict,
+    detailed: bool = False,
+) -> List[str]:
+    """Describe Java dependency scan coverage."""
+    metadata = report_dict.get("metadata") or {}
+
+    total = metadata.get("dependency_manifests_total", 0)
+    scanned = metadata.get("dependency_manifests_scanned", 0)
+    coverage = metadata.get("dependency_coverage") or []
+
+    if not total and not coverage:
+        return []
+
+    lines = [
+        "### Dependency Scan Coverage",
+        "",
+        f"**Manifests scanned:** {scanned}/{total}",
+        "",
+    ]
+
+    if coverage:
+        lines += [
+            "**Warning:** Dependency scan coverage is incomplete.",
+            "",
+        ]
+
+        limit = len(coverage) if detailed else 10
+
+        for entry in coverage[:limit]:
+            filename = _dependency_md_text(
+                entry.get("file", "Unknown")
+            )
+
+            status = _dependency_md_text(
+                entry.get("status", "unknown")
+            )
+
+            reason = str(entry.get("reason", ""))
+
+            if not detailed and len(reason) > 400:
+                reason = reason[:400] + "..."
+
+            reason = _dependency_md_text(reason)
+
+            lines.append(
+                f"- {filename} ({status}): {reason}"
+            )
+
+        if len(coverage) > limit:
+            lines.append(
+                f"- ... and {len(coverage) - limit} more manifests."
+            )
+
+        lines.append("")
+
+    return lines
 
 
 def format_pr_comment_md(
@@ -2750,6 +2960,7 @@ def format_pr_comment_md(
     baseline: Optional[dict] = None,
     alert_on: str = "any_new",
     run_url: str = "",
+    platform: str = "github",
     min_cost_delta: float = 0.0,
     max_findings: int = 10,
 ) -> str:
@@ -2768,21 +2979,32 @@ def format_pr_comment_md(
         baseline: Previous scan report for delta detection
         alert_on: Severity threshold (critical|high|medium|low|any_new|none)
         run_url: Link to workflow run
+        platform: "github" or "bitbucket" -- only changes the wording of the
+            "full report" link, since Bitbucket has no Actions-summary
+            equivalent (points at the Code Insights report / pipeline
+            artifact instead).
         min_cost_delta: Minimum $ change to highlight (default: 0.0 = any change)
         max_findings: Max total findings across all severities (default: 10)
     """
+    def _full_report_link() -> str:
+        if platform == "bitbucket":
+            return f"→ [Full report: see the Code Insights report, or download the HTML artifact]({run_url})"
+        return f"→ [Full report in Actions summary]({run_url})"
+
     findings = report_dict.get("findings", {})
     metrics  = report_dict.get("metrics", {})
     savings  = metrics.get("savings_estimate", {})
-    overall  = report_dict.get("overall", {})
+    overall  = report_dict.get("overall") or {}
     cost_g   = report_dict.get("cost", {})
     sec_g    = report_dict.get("security", {})
     cont_g   = report_dict.get("container", {})
+    dep_g    = report_dict.get("dependencies")
 
     all_findings = (
         list(findings.get("security", [])) +
         list(findings.get("container", [])) +
-        list(findings.get("cost", []))
+        list(findings.get("cost", [])) +
+        list(findings.get("dependencies", []))
     )
 
     # Map alert_on to severity set
@@ -2824,18 +3046,7 @@ def format_pr_comment_md(
     cost_delta_pct = round(cost_delta / base_cost * 100, 1) if base_cost else 0.0
 
     # Delta-aware new finding detection
-    baseline_findings: List[dict] = []
-    if baseline:
-        bf = baseline.get("findings", {})
-        baseline_findings = (
-            list(bf.get("security", [])) +
-            list(bf.get("container", [])) +
-            list(bf.get("cost", []))
-        )
-    base_keys = {
-        (f.get("rule_id") or f.get("check_id", ""), f.get("file", ""))
-        for f in baseline_findings
-    }
+    base_keys = baseline_finding_keys(baseline)
 
     # Filter to new findings in alert severity range (IaC + Container)
     new_findings = []
@@ -2845,8 +3056,7 @@ def format_pr_comment_md(
         sev = f.get("severity", "").lower()
         if sev not in alert_sevs:
             continue
-        fkey = (f.get("rule_id") or f.get("check_id",""), f.get("file",""))
-        if baseline and fkey in base_keys:
+        if baseline and finding_key(f) in base_keys:
             continue
         new_findings.append(f)
     
@@ -2855,8 +3065,7 @@ def format_pr_comment_md(
         sev = f.get("severity", "").lower()
         if sev not in alert_sevs:
             continue
-        fkey = (f.get("rule_id") or f.get("check_id",""), f.get("file",""))
-        if baseline and fkey in base_keys:
+        if baseline and finding_key(f) in base_keys:
             continue
         new_findings.append(f)
 
@@ -2864,7 +3073,8 @@ def format_pr_comment_md(
     if not baseline:
         new_findings = [f for f in iac_findings + container_findings if f.get("severity","").lower() in alert_sevs]
 
-    # Sort new findings by severity (critical first), then by type (IaC before containers)
+    # Sort new findings by severity (critical first), then by type (IaC before
+    # containers), then CVEs most likely to be exploited (EPSS) first
     def _sev_weight(f: dict) -> tuple:
         sev = f.get("severity", "").lower()
         try:
@@ -2873,14 +3083,14 @@ def format_pr_comment_md(
             sev_idx = 999
         # 0 for IaC findings, 1 for container findings (IaC shown first)
         type_idx = 1 if _is_container(f) else 0
-        return (sev_idx, type_idx)
+        return (sev_idx, type_idx, epss_sort_value(f))
     new_findings.sort(key=_sev_weight)
 
     # Grade change detection
     grade_dropped = False
     grade_change_msg = ""
-    if baseline:
-        base_overall = baseline.get("overall", {})
+    if baseline and baseline.get("overall") and overall:
+        base_overall = baseline["overall"]
         base_letter  = base_overall.get("letter", "A")
         curr_letter  = overall.get("letter", "A")
         grade_idx = {'A': 0, 'B': 1, 'C': 2, 'D': 3, 'F': 4}
@@ -2912,7 +3122,11 @@ def format_pr_comment_md(
     # Build comment
     letter = overall.get("letter", "?")
     pct    = overall.get("percentage", 0)
-    title = f"## 🔍 InfraScan: {letter} ({pct}%){grade_change_msg}"
+    title = (
+        f"## 🔍 InfraScan: {letter} ({pct}%){grade_change_msg}"
+        if overall
+        else "## 🔍 InfraScan: N/A"
+    )
     lines  = [title, ""]
 
     # ── Grade overview table (always) ─────────────────────────────────────────
@@ -2934,9 +3148,12 @@ def format_pr_comment_md(
         _grade_row("Security",   sec_g),
         _grade_row("Cost",       cost_g),
         _grade_row("Containers", cont_g),
+        _grade_row("Dependencies", dep_g),
     ] if r]
     if grade_rows:
         lines += ["| Category | Grade | Findings |", "|---|---|---|"] + grade_rows + [""]
+    lines += _unscanned_images_md(report_dict)
+    lines += _dependency_coverage_md(report_dict)
 
     # ── Infrastructure cost (show if exists OR changed above threshold) ───────
     show_cost = total_cost > 0 or abs(cost_delta) >= min_cost_delta
@@ -2959,7 +3176,7 @@ def format_pr_comment_md(
     if not has_actionable:
         lines.append("✅ No new findings above threshold.")
         if run_url:
-            lines += ["", f"→ [Full report in Actions summary]({run_url})"]
+            lines += ["", _full_report_link()]
         return "\n".join(lines)
 
     # ── New findings (IaC + Container, top N most important, sorted by severity) ──
@@ -2983,10 +3200,18 @@ def format_pr_comment_md(
             sev = f.get("severity", "").upper()
             emoji = emoji_map.get(sev.lower(), '⚪')
             rid   = f.get("rule_id") or f.get("check_id", "")
-            fname = os.path.basename(f.get("file", ""))
+            epss  = format_epss(f)
+            if epss:
+                rid = f"{rid} ({epss})"
+            fname = f.get("file", "") or f.get("image", "")
             line_n = f.get("line", "")
             loc   = f"{fname}:{line_n}" if line_n else fname
             desc  = (f.get("description", f.get("name", "")))[:70]
+            if f.get("scanner") == "osv-scanner":
+                rid = _dependency_md_text(rid)
+                loc = _dependency_md_text(loc)
+                desc = _dependency_finding_description(f)
+
             lines.append(f"| {emoji} {sev} | {rid} | {loc} | {desc} |")
         
         if overflow > 0:
@@ -2994,7 +3219,7 @@ def format_pr_comment_md(
         lines.append("")
 
     if run_url:
-        lines.append(f"→ [Full report in Actions summary]({run_url})")
+        lines.append(_full_report_link())
 
     return "\n".join(lines)
 

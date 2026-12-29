@@ -1,6 +1,12 @@
+import logging
 import os
 import re
+import time
 from rules.definitions import check_rules
+from scanner.logs import format_duration
+from scanner.paths import excluding, is_excluded, walk
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_EXCLUDED_DIRS = {
     ".git", ".terraform", ".terragrunt-cache",
@@ -59,10 +65,28 @@ def is_root_module(directory_path: str) -> bool:
 from scanner.checkov_scanner import CheckovScanner
 from scanner.docker_scout_scanner import DockerScoutScanner
 from scanner.grype_scanner import GrypeScanner
+from scanner.dependency_scanner import (
+    DependencyScanner,
+    is_java_manifest,
+)
+from scanner.image_utils import (
+    docker_hub_credentials_available,
+    find_compose_files,
+    find_kubernetes_files,
+    filter_container_files,
+    extract_images_from_compose,
+    extract_images_from_kubernetes,
+    drop_ignored_images,
+)
+from scanner.base import ScanResult
+from scanner.epss import enrich_with_epss, epss_sort_value
 
 CHECKOV_SCANNER = CheckovScanner()
 DOCKER_SCOUT_SCANNER = DockerScoutScanner()
 GRYPE_SCANNER = GrypeScanner()
+DEPENDENCY_SCANNER = DependencyScanner()
+
+_CONTAINER_SEVERITY_ORDER = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1, 'info': 0}
 
 # Get container scanner preference from environment
 def get_container_scanner():
@@ -91,7 +115,7 @@ def detect_all_frameworks(path: str = None, files: list = None) -> list:
     if files:
         scan_files = files
     elif path:
-        for root, dirs, f_list in os.walk(path):
+        for root, dirs, f_list in walk(path):
             for file in f_list:
                 scan_files.append(os.path.join(root, file))
     
@@ -156,7 +180,7 @@ def detect_framework(path: str = None, files: list = None) -> str:
     if files:
         scan_files = files
     elif path:
-        for root, dirs, f_list in os.walk(path):
+        for root, dirs, f_list in walk(path):
             for file in f_list:
                 scan_files.append(os.path.join(root, file))
     
@@ -220,7 +244,7 @@ def count_resources(path=None, framework='terraform', files=None):
     if files:
         scan_files = files
     elif path:
-        for root, dirs, f_list in os.walk(path):
+        for root, dirs, f_list in walk(path):
             for file in f_list:
                 scan_files.append(os.path.join(root, file))
 
@@ -282,7 +306,7 @@ def count_resources(path=None, framework='terraform', files=None):
         if files:
             scan_files_ansible = [f for f in files if f.endswith(('.yml', '.yaml'))]
         else:
-            for root, dirs, f_list in os.walk(path):
+            for root, dirs, f_list in walk(path):
                 for file in f_list:
                     if file.endswith(('.yml', '.yaml')):
                         scan_files_ansible.append(os.path.join(root, file))
@@ -314,37 +338,117 @@ def count_resources(path=None, framework='terraform', files=None):
     
     return resource_count
 
-def resolve_included_paths(base_path, included_paths):
-    """
-    Resolve a list of files and directories into a list of individual files to scan.
-    """
+def resolve_included_paths(
+    base_path,
+    included_paths,
+    include_dependencies=False,
+):
+    """Resolve included files and directories into scannable files."""
     resolved_files = []
-    
-    # Valid file extensions/names for scanning
-    valid_extensions = ('.tf', '.yml', '.yaml', '.json', 'Dockerfile')
-    compose_patterns = ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml')
-    
+
+    valid_extensions = (
+        '.tf',
+        '.yml',
+        '.yaml',
+        '.json',
+        'Dockerfile',
+    )
+
+    compose_patterns = (
+        'docker-compose.yml',
+        'docker-compose.yaml',
+        'compose.yml',
+        'compose.yaml',
+    )
+
     for path_item in included_paths:
-        full_path = os.path.join(base_path, path_item) if not os.path.isabs(path_item) else path_item
-        
+        full_path = (
+            os.path.join(base_path, path_item)
+            if not os.path.isabs(path_item)
+            else path_item
+        )
+
         if not os.path.exists(full_path):
-            raise FileNotFoundError(f"Path '{path_item}' does not exist.")
-            
+            raise FileNotFoundError(
+                f"Path '{path_item}' does not exist."
+            )
+
         if os.path.isfile(full_path):
-            # Check if it's a valid file we can scan
-            is_valid = full_path.endswith(valid_extensions) or any(p in os.path.basename(full_path) for p in compose_patterns)
+            is_valid = (
+                full_path.endswith(valid_extensions)
+                or any(
+                    pattern in os.path.basename(full_path)
+                    for pattern in compose_patterns
+                )
+                or (
+                    include_dependencies
+                    and is_java_manifest(full_path)
+                )
+            )
+
             if not is_valid:
-                 raise ValueError(f"File '{path_item}' is not a recognized IaC or container file for scanning.")
+                raise ValueError(
+                    f"File '{path_item}' is not a recognized "
+                    "IaC, container or enabled dependency file "
+                    "for scanning."
+                )
+
             resolved_files.append(full_path)
+
         elif os.path.isdir(full_path):
             for root, dirs, files in os.walk(full_path):
-                for file in files:
-                    if file.endswith(valid_extensions) or file.startswith('docker-compose') or file.startswith('compose'):
-                        resolved_files.append(os.path.join(root, file))
-    
+                for filename in files:
+                    file_path = os.path.join(root, filename)
+
+                    if (
+                        filename.endswith(valid_extensions)
+                        or filename.startswith('docker-compose')
+                        or filename.startswith('compose')
+                        or (
+                            include_dependencies
+                            and is_java_manifest(file_path)
+                        )
+                    ):
+                        resolved_files.append(file_path)
+
     return list(set(resolved_files))
 
-def scan_directory(path, scanner_type='regex', framework='terraform', download_external_modules=False, included_paths=None):
+def _unscanned_container_result(path, files, reason):
+    """Record discovered images when the container scanner cannot run."""
+    if files:
+        compose_files, k8s_files = filter_container_files(files)
+    else:
+        compose_files = find_compose_files(path)
+        k8s_files = find_kubernetes_files(path)
+
+    images = {}
+
+    for file in compose_files:
+        for image, line in extract_images_from_compose(file, path):
+            images.setdefault(image, file)
+
+    for file in k8s_files:
+        for image, line in extract_images_from_kubernetes(file):
+            images.setdefault(image, file)
+
+    images = drop_ignored_images(images)
+
+    unscanned = [
+        {
+            "image": image,
+            "file": os.path.relpath(file, path),
+            "reason": reason,
+        }
+        for image, file in images.items()
+    ]
+
+    return ScanResult(
+        unscanned_images=unscanned,
+        images_total=len(images),
+        images_scanned=0,
+    )
+
+def scan_directory(path, scanner_type='regex', framework='terraform', download_external_modules=False, included_paths=None, scan_info=None):
     """
     Scan a directory for IaC issues.
     
@@ -354,10 +458,16 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
             - 'fast' or 'regex': Cost-focused regex scanner only
             - 'containers': Container vulnerability scanning only (Docker Scout or Grype)
             - 'checkov': Checkov IaC security only
-            - 'comprehensive': All scanners (regex + Checkov + containers)
+            - 'dependencies': Java dependency vulnerability scanning
+            - 'comprehensive': All scanners (regex, Checkov, containers, dependencies)
         framework: IaC framework type (terraform, kubernetes, cloudformation, auto)
         download_external_modules: Whether to download external modules
         included_paths: Optional list of specific files or directories to scan
+        scan_info: Optional dict filled with container-scan coverage --
+            'unscanned_images' (list of {image, file, reason}) and
+            'container_images_total', plus 'container_images_scanned' (the
+            container grade's denominator) and 'cost_files_scanned'. Kept out of the return tuple so
+            existing callers don't change.
     
     Returns:
         Tuple of (findings_list, resource_count, extra_recommendations)
@@ -377,8 +487,19 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
     for s in scanners:
         if s in ['fast', 'regex']:
             normalized_scanners.append('regex')
-        elif s in ['both', 'comprehensive']:
-            normalized_scanners.extend(['regex', 'checkov', 'containers'])
+        elif s == 'comprehensive':
+            normalized_scanners.extend([
+                'regex',
+                'checkov',
+                'containers',
+                'dependencies',
+            ])
+        elif s == 'both':
+            normalized_scanners.extend([
+                'regex',
+                'checkov',
+                'containers',
+            ])
         else:
             normalized_scanners.append(s)
     
@@ -388,24 +509,58 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
     # Resolve included paths if provided
     resolved_files = None
     if included_paths:
-        resolved_files = resolve_included_paths(path, included_paths)
+        resolved_files = resolve_included_paths(
+            path,
+            included_paths,
+            include_dependencies=(
+                'dependencies' in active_scanners
+            ),
+        )
+        resolved_files = [f for f in resolved_files if not is_excluded(os.path.relpath(f, path))]
         if not resolved_files:
-            print(f"Warning: No valid files found in included paths: {included_paths}")
+            logger.warning(f"No valid files found in included paths: {included_paths}")
             return [], 0, []
 
+    dependency_files = resolved_files
+
+    if resolved_files is not None:
+        resolved_files = [
+            file
+            for file in resolved_files
+            if not is_java_manifest(file)
+        ]
+
+    # An empty explicit file selection must not trigger a full scan.
+    scan_infrastructure = (
+        resolved_files is None or bool(resolved_files)
+    )
+
+    if not scan_infrastructure and scan_info is not None:
+        if 'regex' in active_scanners:
+            scan_info['cost_files_scanned'] = 0
+
+        if 'containers' in active_scanners:
+            scan_info['container_images_total'] = 0
+            scan_info['container_images_scanned'] = 0
+            scan_info['unscanned_images'] = []
+
     # Auto-detect framework if needed
-    if framework == 'smart' or framework == 'auto' or not framework:
+    if scan_infrastructure and (
+        framework == 'smart'
+        or framework == 'auto'
+        or not framework
+    ):
         all_frameworks = detect_all_frameworks(path, files=resolved_files)
         
         # For 'smart' mode: detect all frameworks and use 'all' if multiple are found
         if framework == 'smart':
             if len(all_frameworks) > 1:
                 framework = 'all'
-                print(f"[i] Multiple IaC frameworks detected: {', '.join(all_frameworks)}")
-                print("[i] Scanning all frameworks for comprehensive coverage")
+                logger.info(f"Multiple IaC frameworks detected: {', '.join(all_frameworks)}; "
+                            "scanning all of them")
             else:
                 framework = all_frameworks[0] if all_frameworks else 'all'
-                print(f"[i] Detected framework: {framework}")
+                logger.info(f"Detected framework: {framework}")
         else:
             # For 'auto' mode: traditional behavior - pick the dominant one
             # Don't use detect_framework() directly as it returns 'all' for multiple frameworks
@@ -423,36 +578,44 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
             # Pick the one that was detected (or first one if tie)
             dominant = max(all_frameworks, key=lambda x: (framework_counts[x], all_frameworks.index(x)), default='all')
             framework = dominant
-            print(f"Detected framework: {framework}")
+            logger.info(f"Detected framework: {framework}")
             
             # Show warning if multiple frameworks exist but only one is being scanned
             if len(all_frameworks) > 1:
                 ignored = [f for f in all_frameworks if f != framework]
-                print(f"[!] WARNING: Detected {len(all_frameworks)} framework types: {', '.join(all_frameworks)}")
-                print(f"[!] Only scanning: {framework}")
-                print(f"[!] Ignored: {', '.join(ignored)}")
-                print("[!] To scan all frameworks, use: --framework all")
+                logger.warning(f"Detected {len(all_frameworks)} framework types: {', '.join(all_frameworks)}. "
+                               f"Only scanning {framework}, ignoring {', '.join(ignored)}. "
+                               "To scan all frameworks, use: --framework all")
 
     # Count resources for reporting
-    resource_count = count_resources(path, framework, files=resolved_files)
+    resource_count = (
+        count_resources(path, framework, files=resolved_files)
+        if scan_infrastructure
+        else 0
+    )
     # Log discovered files
     if resolved_files:
-        print("Files passed to Checkov:")
+        logger.info("Files to scan:")
         for file in resolved_files:
-            print(f"  - {os.path.relpath(file, path)}")
+            logger.info(f"  - {os.path.relpath(file, path)}")
     
     # Run cost-focused regex scanner
-    if 'regex' in active_scanners:
+    if 'regex' in active_scanners and scan_infrastructure:
+        stage_started, findings_before = time.monotonic(), len(results)
+        logger.info("Cost rules (regex) scan...")
         # Run regex-based scanner
         all_files = []
-        if resolved_files:
+        if resolved_files is not None:
             all_files = [f for f in resolved_files if f.endswith(".tf")]
         else:
-            for root, dirs, files in os.walk(path):
+            for root, dirs, files in walk(path):
                 for file in files:
                     if file.endswith(".tf"):
                         full_path = os.path.join(root, file)
                         all_files.append(full_path)
+
+        if scan_info is not None:
+            scan_info['cost_files_scanned'] = len(all_files)
 
         def _is_cost_eligible_dir(dir_path: str) -> bool:
             """True when a directory should participate in COST-* scanning.
@@ -471,7 +634,7 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
         # cost-eligible directories only.
         _root_cache: dict = {}
         for file_path in all_files:
-            print(f"[INFO] Scanning Terraform file: {os.path.relpath(file_path, path)}")
+            logger.info(f"Scanning Terraform file: {os.path.relpath(file_path, path)}")
             dir_path = os.path.dirname(file_path)
             if dir_path not in _root_cache:
                 _root_cache[dir_path] = _is_cost_eligible_dir(dir_path)
@@ -496,15 +659,15 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
             dir_files = [f for f in all_files if os.path.dirname(f) == dir_path]
             if dir_files and cost_rules:
                 results.extend(scan_directory_level(dir_path, dir_files, cost_rules))
+        _log_stage_done("Cost rules (regex) scan", stage_started, len(results) - findings_before,
+                        f"{len(all_files)} file(s)")
     
     # Run IaC security scanner (Checkov)
-    if 'checkov' in active_scanners:
+    if 'checkov' in active_scanners and scan_infrastructure:
         if CHECKOV_SCANNER.is_available():
+            stage_started, findings_before = time.monotonic(), len(results)
+            logger.info(f"Checkov scan ({framework})...")
             try:
-                if resolved_files:
-                    print("[INFO] Files passed to Checkov:")
-                    for file in resolved_files:
-                        print(f"  - {os.path.relpath(file, path)}")
                 checkov_result = CHECKOV_SCANNER.scan(
                     path,
                     files=resolved_files,
@@ -513,52 +676,144 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
                 )
                 results.extend(checkov_result.findings)
             except Exception as e:
-                print(f"Warning: Checkov scan failed: {e}")
+                logger.warning(f"Checkov scan failed: {e}")
+            _log_stage_done("Checkov scan", stage_started, len(results) - findings_before)
         else:
-            print("Warning: Checkov is not installed. Install with: pip install checkov")
+            logger.warning("Checkov is not installed. Install with: pip install checkov")
 
     # Run container security scanner (Docker Scout or Grype based on config)
     extra_recommendations = []  # Track extra recommendations from container scanner
-    if 'containers' in active_scanners:
+    if 'containers' in active_scanners and scan_infrastructure:
+        stage_started, findings_before = time.monotonic(), len(results)
+        logger.info("Container image scan...")
         container_scanner = get_container_scanner()
+
+        def _record_coverage(result):
+            if scan_info is not None:
+                scan_info['unscanned_images'] = result.unscanned_images
+                scan_info['container_images_total'] = result.images_total
+                scan_info['container_images_scanned'] = result.images_scanned
+
+        # Scout gives fewer false positives, but needs a Docker Hub login
+        # even on a free account -- without one every image fails auth, so
+        # go straight to Grype rather than paying for a doomed Scout attempt.
+        if (container_scanner != 'grype' and not docker_hub_credentials_available()
+                and GRYPE_SCANNER.is_available()):
+            logger.info("No Docker Hub credentials found (DOCKER_HUB_USERNAME/DOCKER_HUB_PASSWORD) -- "
+                        "using Grype instead of Docker Scout. Set them to use Docker Scout (fewer false positives).")
+            container_scanner = 'grype'
 
         if container_scanner == 'grype':
             if GRYPE_SCANNER.is_available():
                 try:
                     grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
                     results.extend(grype_result.findings)
+                    _record_coverage(grype_result)
                 except Exception as e:
-                    print(f"Warning: Grype scan failed: {e}")
+                    logger.warning(f"Grype scan failed: {e}")
+                    _record_coverage(
+                        _unscanned_container_result(
+                            path, resolved_files, f"Grype scan failed: {e}"
+                        )
+                    )
             else:
-                print("Warning: Grype is not installed. See https://github.com/anchore/grype for installation")
+                logger.warning("Grype is not installed. See https://github.com/anchore/grype for installation")
+                _record_coverage(
+                    _unscanned_container_result(
+                        path, resolved_files, "Grype is not available"
+                    )
+                )
         else:  # docker-scout (default)
             if DOCKER_SCOUT_SCANNER.is_available():
                 try:
                     scout_result = DOCKER_SCOUT_SCANNER.scan(path, files=resolved_files)
 
                     if scout_result.auth_failed and GRYPE_SCANNER.is_available() and not scout_result.findings:
-                        print("\n[i] Falling back to Grype scanner (no Docker Hub login detected)...")
+                        logger.info("Falling back to Grype scanner (no Docker Hub login detected)...")
                         try:
                             grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
                             results.extend(grype_result.findings)
-                            print(f"    Grype scan completed with {len(grype_result.findings)} findings.")
+                            _record_coverage(grype_result)
+                            logger.info(f"Grype scan completed with {len(grype_result.findings)} findings.")
                         except Exception as grype_e:
-                            print(f"    Grype fallback failed: {grype_e}")
+                            logger.warning(f"Grype fallback failed: {grype_e}")
+                            _record_coverage(scout_result)
                     else:
                         results.extend(scout_result.findings)
                         extra_recommendations.extend(scout_result.extra_recommendations)
+                        _record_coverage(scout_result)
                 except Exception as e:
-                    print(f"Warning: Docker Scout scan failed: {e}")
+                    logger.warning(f"Docker Scout scan failed: {e}")
+                    _record_coverage(
+                        _unscanned_container_result(
+                            path, resolved_files, f"Docker Scout scan failed: {e}"
+                        )
+                    )
             elif GRYPE_SCANNER.is_available():
-                print("\n[i] Docker Scout is not installed, falling back to Grype scanner...")
+                logger.info("Docker Scout is not installed, falling back to Grype scanner...")
                 try:
                     grype_result = GRYPE_SCANNER.scan(path, files=resolved_files)
                     results.extend(grype_result.findings)
-                    print(f"    Grype scan completed with {len(grype_result.findings)} findings.")
+                    _record_coverage(grype_result)
+                    logger.info(f"Grype scan completed with {len(grype_result.findings)} findings.")
                 except Exception as grype_e:
-                    print(f"    Grype fallback failed: {grype_e}")
+                    logger.warning(f"Grype fallback failed: {grype_e}")
+                    _record_coverage(
+                        _unscanned_container_result(
+                            path, resolved_files, f"Grype fallback failed: {grype_e}"
+                        )
+                    )
             else:
-                print("Warning: Docker Scout is not installed. See https://docs.docker.com/scout/ for installation")
+                logger.warning("Docker Scout is not installed. See https://docs.docker.com/scout/ for installation")
+                _record_coverage(
+                    _unscanned_container_result(
+                        path, resolved_files,
+                        "Neither Docker Scout nor Grype is available"
+                    )
+                )
+        results[findings_before:] = prioritize_container_findings(results[findings_before:])
+        _log_stage_done("Container image scan", stage_started, len(results) - findings_before)
+
+    # Run Java dependency vulnerability scanner
+    if 'dependencies' in active_scanners:
+        stage_started = time.monotonic()
+        findings_before = len(results)
+
+        dependency_result = DEPENDENCY_SCANNER.scan(
+            path,
+            files=dependency_files,
+        )
+
+        results.extend(dependency_result.findings)
+
+        extra_recommendations.extend(
+            dependency_result.extra_recommendations
+        )
+
+        if scan_info is not None:
+            scan_info['dependency_manifests_total'] = (
+                dependency_result.dependency_manifests_total
+            )
+
+            scan_info['dependency_manifests_scanned'] = (
+                dependency_result.dependency_manifests_scanned
+            )
+
+            scan_info['dependency_coverage'] = (
+                dependency_result.dependency_coverage
+            )
+
+        if dependency_result.dependency_manifests_total:
+            _log_stage_done(
+                "Java dependency scan",
+                stage_started,
+                len(results) - findings_before,
+                (
+                    f"{dependency_result.dependency_manifests_scanned}/"
+                    f"{dependency_result.dependency_manifests_total} "
+                    "manifest(s)"
+                ),
+            )
     
     # Add scanner tag to regex results and normalize paths
     for result in results:
@@ -572,8 +827,32 @@ def scan_directory(path, scanner_type='regex', framework='terraform', download_e
             except ValueError:
                 # Fallback if path is on a different drive or something
                 pass
-    
+
+    # The walks already skip excluded paths; this also catches findings a
+    # scanner reports for a file it reached some other way (e.g. a module
+    # Checkov followed into an excluded directory).
+    results = [r for r in results if not is_excluded(r.get('file', ''))]
+
     return results, resource_count, extra_recommendations
+
+def prioritize_container_findings(findings):
+    """Add EPSS to container findings (scanner/epss.py) and order them worst
+    severity first, and within a severity the CVEs most likely to be
+    exploited (highest EPSS) first. The text report, PR comments and JSON all
+    keep this order."""
+    if not findings:
+        return findings
+    enrich_with_epss(findings)
+    return sorted(findings, key=lambda f: (-_CONTAINER_SEVERITY_ORDER.get(str(f.get('severity', '')).lower(), 0),
+                                           epss_sort_value(f)))
+
+
+def _log_stage_done(stage, started, finding_count, detail=None):
+    """`<stage> finished in 1m 05s: 12 finding(s)`, so the slow stage stands out in CI logs."""
+    extra = f", {detail}" if detail else ""
+    logger.info(f"{stage} finished in {format_duration(time.monotonic() - started)}: "
+                f"{finding_count} finding(s){extra}")
+
 
 def scan_file(filepath):
     """
@@ -594,7 +873,7 @@ def scan_file(filepath):
         # In a more advanced version, we would parse HCL here
         findings = check_rules(filepath, content)
     except Exception as e:
-        print(f"Warning: Could not read file {filepath}: {e}")
+        logger.warning(f"Could not read file {filepath}: {e}")
     
     return findings
 

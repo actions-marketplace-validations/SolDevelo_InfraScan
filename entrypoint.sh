@@ -2,32 +2,33 @@
 set -e
 
 # InfraScan Entrypoint Script
-# Handles switching between Web App and CLI modes
 
-# 1. Explicitly check for 'web' mode
-if [ "$1" = "web" ]; then
-    shift
-    echo "Starting InfraScan Web Server..."
-    if [ $# -eq 0 ]; then
-        exec gunicorn --bind 0.0.0.0:5000 --timeout 600 --workers 2 app:app
-    else
-        exec gunicorn "$@"
-    fi
-fi
-
-# 2. Check for 'cli' mode (legacy compatibility or explicit choice)
+# Explicit CLI mode.
 if [ "$1" = "cli" ]; then
     shift
+    if [ $# -eq 0 ] && [ -n "$BITBUCKET_CLONE_DIR" ]; then
+        # Bitbucket invokes the image with its default CMD and
+        # provides pipe configuration through environment variables.
+        exec /opt/infrascan/pipe/pipe.sh
+    fi
     exec python /opt/infrascan/cli.py "$@"
 fi
 
-# 3. Check if the command is an existing system command (like bash, sh, ls)
+# Explicit pipe mode.
+if [ "$1" = "pipe" ]; then
+    shift
+    exec /opt/infrascan/pipe/pipe.sh "$@"
+fi
+
+# Allow existing system commands.
 if command -v "$1" >/dev/null 2>&1; then
     exec "$@"
 fi
 
-# 4. Default: Run as a CLI tool
-# This handles cases like 'docker run ... --scanner ...' or just 'docker run ...'
-# if CMD is set to something other than 'web' or 'cli' or a system command.
+# Default CLI execution.
+if [ $# -eq 0 ] && [ -n "$BITBUCKET_CLONE_DIR" ]; then
+    exec /opt/infrascan/pipe/pipe.sh
+fi
+
 echo "Running InfraScan CLI..."
 exec python /opt/infrascan/cli.py "$@"

@@ -4,6 +4,7 @@ import sys
 import argparse
 import json
 import logging
+import time
 import requests
 try:
     from colorama import Fore, Style, init
@@ -15,14 +16,32 @@ except ImportError:
     def init(*args, **kwargs): pass
 
 from dotenv import load_dotenv
+from scanner.epss import format_epss
+from scanner.logs import format_duration, setup_logging, timed
 from scanner.parser import scan_directory
+from scanner.paths import excluding, normalize_excludes
 from reporter.grading import ReportGenerator
 from reporter.html_generator import generate_standalone_html
+from reporter.cloud_tip import TIP_LINK_TEXT, TIP_TEXT, cloud_url
+from ci_adapters import detect_platform
+from ci_adapters.github import (
+    emit_annotations,
+    post_pr_comment,
+    write_gh_step_summary,
+    build_gh_actions_context,
+)
+from ci_adapters.bitbucket import (
+    emit_bb_annotations,
+    post_bb_pr_comment,
+    upsert_bb_report,
+    build_bb_pipelines_context,
+)
 
-__version__ = "1.1.0"
+__version__ = "1.2.5"
 
-# Setup basic logging
-logging.basicConfig(level=logging.ERROR, format='%(levelname)s: %(message)s')
+# Progress and problems go to stderr with timestamps (set up in main());
+# stdout is reserved for the report itself.
+logger = logging.getLogger("cli")
 
 def load_baseline(path: str) -> dict:
     """Load a baseline report JSON; return empty dict if path is blank or missing."""
@@ -32,7 +51,7 @@ def load_baseline(path: str) -> dict:
         with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
     except Exception as e:
-        print(f"[warn] Could not load baseline {path}: {e}", file=sys.stderr)
+        logger.warning(f"Could not load baseline {path}: {e}")
         return {}
 
 
@@ -41,6 +60,7 @@ def collect_ci_limits(scanner_type: str) -> dict:
     from scanner.checkov_scanner import CheckovScanner
     from scanner.docker_scout_scanner import DockerScoutScanner
     from scanner.grype_scanner import GrypeScanner
+    from scanner.dependency_scanner import DependencyScanner
     container_cls = DockerScoutScanner
     try:
         from scanner.parser import get_container_scanner
@@ -51,97 +71,9 @@ def collect_ci_limits(scanner_type: str) -> dict:
     return {
         'security':  dict(CheckovScanner.CI_SEVERITY_LIMITS),
         'container': dict(container_cls.CI_SEVERITY_LIMITS),
+        'dependencies': dict(DependencyScanner.CI_SEVERITY_LIMITS),
         'cost':      {},  # cost rules use base Scanner defaults
     }
-
-
-def emit_annotations(report_dict: dict, baseline: dict, alert_on: str) -> None:
-    """Emit GitHub Actions workflow commands for inline PR annotations.
-
-    Security findings at or above alert_on threshold -> ::error/::warning.
-    Resources that became more expensive vs baseline -> ::warning.
-    """
-    if not os.getenv('GITHUB_ACTIONS'):
-        return
-
-    findings = report_dict.get('findings', {})
-    all_findings = (
-        list(findings.get('security', [])) +
-        list(findings.get('container', [])) +
-        list(findings.get('cost', []))
-    )
-
-    # Map alert_on to severity levels
-    alert_sevs = set()
-    if alert_on == 'critical':
-        alert_sevs = {'critical'}
-    elif alert_on in ('critical_high', 'high'):  # critical_high is deprecated alias
-        alert_sevs = {'critical', 'high'}
-    elif alert_on == 'medium':
-        alert_sevs = {'critical', 'high', 'medium'}
-    elif alert_on == 'low':
-        alert_sevs = {'critical', 'high', 'medium', 'low'}
-    elif alert_on == 'any_new':
-        alert_sevs = {'critical', 'high', 'medium', 'low', 'info'}
-    # alert_on == 'none' -> alert_sevs stays empty
-
-    # Create set of container findings for fast lookup
-    container_findings = set(id(f) for f in findings.get('container', []))
-    
-    # Helper to identify container findings
-    def _is_container(f: dict) -> bool:
-        return id(f) in container_findings
-
-    # Sort findings: by severity (critical first), then by type (IaC before containers)
-    severity_order = ['critical', 'high', 'medium', 'low', 'info']
-    def _sort_key(f: dict) -> tuple:
-        sev = f.get('severity', '').lower()
-        try:
-            sev_idx = severity_order.index(sev)
-        except ValueError:
-            sev_idx = 999
-        type_idx = 1 if _is_container(f) else 0
-        return (sev_idx, type_idx)
-    all_findings.sort(key=_sort_key)
-
-    for f in all_findings:
-        sev = f.get('severity', '').lower()
-        if sev not in alert_sevs:
-            continue
-        rid   = f.get('rule_id') or f.get('check_id', 'FINDING')
-        fpath = f.get('file', '')
-        line  = f.get('line', '')
-        desc  = f.get('description', f.get('name', rid))
-        # Critical = error, High = warning, others = notice
-        if sev == 'critical':
-            level = 'error'
-        elif sev == 'high':
-            level = 'warning'
-        else:
-            level = 'notice'
-        loc   = f"file={fpath}" + (f",line={line}" if line else "")
-        print(f"::{level} {loc},title={rid}::{desc}")
-
-    # Cost-increase annotations only when a baseline is present
-    if not baseline:
-        return
-    base_costs = {
-        rc['resource_name']: rc['total_usd_month']
-        for rc in baseline.get('metrics', {}).get('resource_costs', [])
-    }
-    for rc in report_dict.get('metrics', {}).get('resource_costs', []):
-        base = base_costs.get(rc['resource_name'])
-        if base is None:
-            continue
-        delta = round(rc['total_usd_month'] - base, 2)
-        if delta > 1.0:
-            fpath = rc.get('file', '')
-            line  = rc.get('line', '')
-            loc   = f"file={fpath}" + (f",line={line}" if line else "")
-            print(f"::warning {loc},title=COST-DELTA::"
-                  f"{rc['resource_name']} cost increased: "
-                  f"${base:.2f}/mo \u2192 ${rc['total_usd_month']:.2f}/mo "
-                  f"(+${delta:.2f}/mo)")
 
 
 def send_slack_notification(message: str) -> None:
@@ -152,75 +84,9 @@ def send_slack_notification(message: str) -> None:
     try:
         response = requests.post(webhook_url, json={'text': message}, timeout=5)
         if response.status_code >= 400:
-            print(f"Slack notification failed: {response.status_code} - {response.text}", file=sys.stderr)
+            logger.warning(f"Slack notification failed: {response.status_code} - {response.text}")
     except Exception as e:
-        print(f"Slack notification error: {e}", file=sys.stderr)
-
-def post_pr_comment(body: str) -> None:
-    """Post (or update) a PR comment via the GitHub REST API."""
-    token      = os.getenv('GITHUB_TOKEN', '').strip()
-    event_path = os.getenv('GITHUB_EVENT_PATH', '').strip()
-    repo       = os.getenv('GITHUB_REPOSITORY', '').strip()
-    if not (token and event_path and repo):
-        return
-    try:
-        with open(event_path, 'r', encoding='utf-8') as f:
-            event = json.load(f)
-        pr_number = (
-            event.get('pull_request', {}).get('number')
-            or event.get('issue', {}).get('number')
-        )
-        if not pr_number:
-            return
-        marker   = '<!-- infrascan-cost-report -->'
-        full_body = f"{marker}\n{body}"
-        api_url  = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
-        headers  = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-        }
-        # Check for an existing comment with the marker to update rather than post duplicate.
-        existing_resp = requests.get(api_url, headers=headers, timeout=10)
-        if existing_resp.status_code == 200:
-            for comment in existing_resp.json():
-                if marker in comment.get('body', ''):
-                    patch_url = comment['url']
-                    requests.patch(patch_url, json={'body': full_body}, headers=headers, timeout=10)
-                    return
-        requests.post(api_url, json={'body': full_body}, headers=headers, timeout=10)
-    except Exception as e:
-        print(f"PR comment error: {e}", file=sys.stderr)
-
-
-def write_gh_step_summary(content: str) -> None:
-    """Append *content* to the GitHub Actions step summary file."""
-    summary_path = os.getenv('GITHUB_STEP_SUMMARY', '').strip()
-    if not summary_path:
-        return
-    try:
-        with open(summary_path, 'a', encoding='utf-8') as f:
-            f.write(content + '\n')
-    except Exception as e:
-        print(f"Step summary write error: {e}", file=sys.stderr)
-
-
-def build_gh_actions_context() -> dict:
-    """Extract GitHub Actions context from environment variables."""
-    repo = os.getenv('GITHUB_REPOSITORY', '')
-    server = os.getenv('GITHUB_SERVER_URL', 'https://github.com').rstrip('/')
-    run_id = os.getenv('GITHUB_RUN_ID', '')
-    workflow = os.getenv('GITHUB_WORKFLOW', '')
-    ref_name = os.getenv('GITHUB_REF_NAME', '')
-    actor = os.getenv('GITHUB_ACTOR', '')
-    run_url = f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else ''
-    return {
-        'repo': repo,
-        'workflow': workflow,
-        'branch': ref_name,
-        'actor': actor,
-        'run_url': run_url,
-    }
+        logger.warning(f"Slack notification error: {e}")
 
 def setup_args():
     parser = argparse.ArgumentParser(
@@ -237,7 +103,13 @@ def setup_args():
     parser.add_argument(
         "--scanner",
         default="comprehensive",
-        help="Scanner type(s) to run (default: comprehensive). Support multiple scanners separated by comma (e.g., 'regex,containers'). Options: regex, checkov, containers, comprehensive"
+        help=(
+            "Scanner type(s) to run (default: comprehensive). "
+            "Support multiple scanners separated by comma "
+            "(e.g., 'regex,dependencies'). "
+            "Options: regex, checkov, containers, "
+            "dependencies, comprehensive"
+        )
     )
     
     parser.add_argument(
@@ -254,9 +126,17 @@ def setup_args():
     
     parser.add_argument(
         "--fail-on",
-        choices=["any", "high_critical", "grade_a", "grade_b", "grade_c", "grade_d", "grade_f",
-                 "priority_critical", "priority_high", "priority_medium", "priority_low", "priority_info"],
-        help="Exit with error code 1 if findings match criteria (any findings, high/critical findings, grade threshold, or priority threshold)"
+        choices=["never", "any", "high_critical", "grade_a", "grade_b", "grade_c", "grade_d", "grade_f",
+                 "priority_critical", "priority_high", "priority_medium", "priority_low", "priority_info",
+                 "new_any", "new_high_critical", "new_critical"],
+        help="Exit with error code 1 if findings match criteria (default: never; any findings, high/critical findings, grade threshold, "
+             "or priority threshold). new_* count only findings not in --baseline, and are skipped without one."
+    )
+
+    parser.add_argument(
+        "--fail-on-unscanned-images",
+        action="store_true",
+        help="Exit with error code 1 if any container image could not be scanned (default: false)."
     )
     
     parser.add_argument(
@@ -278,7 +158,16 @@ def setup_args():
         dest="include",
         help="Select specific files or directories to scan. Can be used multiple times."
     )
-    
+
+    parser.add_argument(
+        "-x", "--exclude",
+        action="append",
+        dest="exclude",
+        help="Leave files or directories out of the scan, e.g. 'tests,docs' or 'modules/legacy'. "
+             "A name without a slash matches at any depth, like .gitignore; wildcards allowed. "
+             "Comma-separated or repeated."
+    )
+
     parser.add_argument(
         "--version",
         action="version",
@@ -324,9 +213,26 @@ def setup_args():
     )
 
     parser.add_argument(
+        "--max-annotations-per-image",
+        type=int,
+        default=10,
+        dest="max_annotations_per_image",
+        help="Maximum Bitbucket Code Insights annotations per container image, sorted by "
+             "severity (default: 10, 0 = no cap). Keeps one noisy image from drowning out "
+             "every other finding; doesn't affect grading, the PR comment, or the report."
+    )
+
+    parser.add_argument(
         "--baseline",
         default="",
         help="Path to a baseline InfraScan JSON for cost/finding delta comparison."
+    )
+
+    parser.add_argument(
+        "--baseline-fingerprint",
+        default="",
+        dest="baseline_fingerprint",
+        help=argparse.SUPPRESS,  # set by pipe/pipe.sh: identifies the source tree a --baseline-out was scanned from
     )
 
     parser.add_argument(
@@ -356,6 +262,13 @@ def setup_args():
         action="store_true",
         dest="force_comment",
         help="Force a PR comment even when posting rules would normally skip it."
+    )
+
+    parser.add_argument(
+        "--no-tips",
+        action="store_true",
+        dest="no_tips",
+        help="Leave out the line about InfraScan Cloud (console summary, GitHub step summary, HTML report footer)."
     )
 
     parser.add_argument(
@@ -414,17 +327,73 @@ def print_text_report(report_dict, resource_count, scanner_type):
         ]
         br_str = f" [{' | '.join(counts)}]"
         print(f"{name:18}: {color}{Style.BRIGHT}{letter}{Style.RESET_ALL} ({percentage}%){br_str}")
+        if grade.get('cap_reason'):
+            print(f"{'':18}  {Style.DIM}{grade['cap_reason']}{Style.RESET_ALL}")
 
     print_grade_line("Overall Health", overall)
     
-    if scanner_type in ['regex', 'comprehensive']:
+    selected_scanners = {
+        scanner.strip()
+        for scanner in scanner_type.split(',')
+    }
+
+    if selected_scanners & {'regex', 'comprehensive'}:
         print_grade_line("Cost Efficiency", report_dict.get('cost'))
         
-    if scanner_type in ['checkov', 'comprehensive']:
+    if selected_scanners & {'checkov', 'comprehensive'}:
         print_grade_line("IaC Security", report_dict.get('security'))
         
-    if scanner_type in ['containers', 'comprehensive']:
+    if selected_scanners & {'containers', 'comprehensive'}:
         print_grade_line("Container Security", report_dict.get('container'))
+
+    metadata = report_dict.get('metadata') or {}
+    dependency_grade = report_dict.get('dependencies')
+
+    dependency_total = metadata.get(
+        'dependency_manifests_total', 0
+    )
+
+    dependency_scanned = metadata.get(
+        'dependency_manifests_scanned', 0
+    )
+
+    if selected_scanners & {'dependencies', 'comprehensive'}:
+        if dependency_grade:
+            print_grade_line(
+                "Dependency Security",
+                dependency_grade,
+            )
+        elif 'dependencies' in selected_scanners or dependency_total:
+            print("Dependency Security: N/A")
+
+    if dependency_total:
+        print(
+            f"Manifests scanned : "
+            f"{dependency_scanned}/{dependency_total}"
+        )
+
+    dependency_coverage = metadata.get(
+        'dependency_coverage', []
+    )
+
+    if dependency_coverage:
+        print(
+            f"\n{Fore.YELLOW}{Style.BRIGHT}"
+            "DEPENDENCY SCAN COVERAGE:"
+            f"{Style.RESET_ALL}"
+        )
+
+        for entry in dependency_coverage:
+            print(
+                f"  [{entry.get('status', 'unknown').upper()}] "
+                f"{entry.get('file', 'Unknown')}"
+            )
+
+            reason = " ".join(
+                str(entry.get('reason', '')).split()
+            )
+
+            print(f"      {reason}")
 
     # Recommendations
     recs = report_dict.get('analysis', {}).get('recommendations', [])
@@ -446,6 +415,12 @@ def print_text_report(report_dict, resource_count, scanner_type):
             categories.append(('IaC Security', findings_dict['security']))
         if findings_dict.get('container'):
             categories.append(('Container Security', findings_dict['container']))
+
+        if findings_dict.get('dependencies'):
+            categories.append((
+                'Java Dependency Security',
+                findings_dict['dependencies'],
+            ))
             
         if not categories:
             categories = [('General Findings', results)]
@@ -474,10 +449,28 @@ def print_text_report(report_dict, resource_count, scanner_type):
                 file_path = res.get('file', 'Unknown')
                 line_str = f":{res.get('line')}" if res.get('line') else ""
                 
-                print(f"  {sev_color}[{severity}]{Style.RESET_ALL} {Style.BRIGHT}{rule_id}{Style.RESET_ALL}: {res.get('description', '')}")
+                epss = format_epss(res)
+                epss_str = f" {Fore.MAGENTA}({epss}){Style.RESET_ALL}" if epss else ""
+                print(f"  {sev_color}[{severity}]{Style.RESET_ALL} {Style.BRIGHT}{rule_id}{Style.RESET_ALL}{epss_str}: {res.get('description', '')}")
                 print(f"      {Fore.WHITE}at {file_path}{line_str}{Style.RESET_ALL}")
                 if res.get('resource'):
                     print(f"      {Fore.WHITE}resource: {res.get('resource')}{Style.RESET_ALL}")
+
+                if res.get('scanner') == 'osv-scanner':
+                    print(
+                        f"      Package: "
+                        f"{res.get('package', 'Unknown')}"
+                    )
+
+                    print(
+                        f"      Installed version: "
+                        f"{res.get('package_version', 'Unknown')}"
+                    )
+
+                    print(
+                        f"      Fixed version: "
+                        f"{res.get('fix_version') or 'N/A'}"
+                    )
     
     print(f"\n{Fore.CYAN}{Style.BRIGHT}{'=' * 60}\n")
 
@@ -532,31 +525,86 @@ def _print_savings_block(report_dict: dict) -> None:
             print(f"    • {pf.get('rule_id', '')}: {saving_str}/mo  ({fname}:{pf.get('line', '')})")
 
 
-def should_fail(args, report_dict, results):
-    if not args.fail_on:
+def _print_cloud_tip() -> None:
+    """One dimmed line pointing at InfraScan Cloud. Turned off with --no-tips."""
+    source = {'github': 'github-action', 'bitbucket': 'bitbucket-pipe'}.get(detect_platform(), 'cli')
+    print(f"\n{Style.DIM}{TIP_TEXT}: {TIP_LINK_TEXT}, {cloud_url(source)}{Style.RESET_ALL}")
+
+def should_fail_on_unscanned_images(args, report_dict):
+    """Return whether unscanned container images should fail the scan."""
+    if not args.fail_on_unscanned_images:
         return False
-        
+
+    unscanned_images = report_dict.get("metadata", {}).get("unscanned_images", [])
+
+    if not unscanned_images:
+        return False
+
+    logger.error(
+        f"Build failed: {len(unscanned_images)} container image(s) could not be "
+        "scanned and --fail-on-unscanned-images specified."
+    )
+
+    for image in unscanned_images:
+        logger.error(
+            f"Image: {image['image']} | "
+            f"File: {image['file']} | "
+            f"Reason: {image['reason']}"
+        )
+
+    return True
+
+def should_fail(args, report_dict, results, baseline=None):
+    if not args.fail_on or args.fail_on == 'never':
+        return False
+
+    # new_*: only findings the baseline doesn't have (same identity as the PR
+    # comment's "new findings"). No baseline -- a push to the default branch,
+    # or a PR whose base couldn't be scanned -- means nothing to compare
+    # against, so don't fail rather than treat every existing finding as new.
+    if args.fail_on.startswith('new_'):
+        if not baseline:
+            logger.info(f"--fail-on={args.fail_on} not evaluated: no baseline to compare against "
+                        "(expected on the default branch; on a PR it means the base branch couldn't be scanned).")
+            return False
+        from reporter.cost_estimator import finding_key, baseline_finding_keys
+        base_keys = baseline_finding_keys(baseline)
+        new = [r for r in results if finding_key(r) not in base_keys]
+        if args.fail_on == 'new_high_critical':
+            new = [r for r in new if r.get('severity', '').lower() in ('critical', 'high')]
+        elif args.fail_on == 'new_critical':
+            new = [r for r in new if r.get('severity', '').lower() == 'critical']
+        if new:
+            logger.error(f"Build failed: {len(new)} new finding(s) not in the baseline and --fail-on={args.fail_on} specified.")
+            return True
+        return False
+
     if args.fail_on == 'any' and len(results) > 0:
-        print("\n[ERROR] Build failed: Findings detected and --fail-on=any specified.", file=sys.stderr)
+        logger.error("Build failed: Findings detected and --fail-on=any specified.")
         return True
         
     if args.fail_on == 'high_critical':
         critical_high_count = sum(1 for r in results if r.get('severity', '').lower() in ['critical', 'high'])
         if critical_high_count > 0:
-            print(f"\n[ERROR] Build failed: {critical_high_count} high/critical findings detected and --fail-on=high_critical specified.", file=sys.stderr)
+            logger.error(f"Build failed: {critical_high_count} high/critical findings detected and --fail-on=high_critical specified.")
             return True
             
     if args.fail_on.startswith('grade_'):
         grade_order = ['A', 'B', 'C', 'D', 'F']
         fail_grade = args.fail_on.split('_')[1].upper()
-        overall_letter = report_dict.get('overall', {}).get('letter', 'A')
+        overall = report_dict.get('overall')
+
+        if not overall:
+            return False
+
+        overall_letter = overall.get('letter', 'A')
         
         try:
             fail_idx = grade_order.index(fail_grade)
             current_idx = grade_order.index(overall_letter)
             
             if current_idx >= fail_idx:
-                print(f"\n[ERROR] Build failed: Overall grade is {overall_letter} and --fail-on={args.fail_on} specified (threshold: {fail_grade} or worse).", file=sys.stderr)
+                logger.error(f"Build failed: Overall grade is {overall_letter} and --fail-on={args.fail_on} specified (threshold: {fail_grade} or worse).")
                 return True
         except ValueError:
             pass # Should not happen due to argparse choices
@@ -572,10 +620,17 @@ def should_fail(args, report_dict, results):
         ]
         
         if findings_at_or_above:
-            print(f"\n[ERROR] Build failed: {len(findings_at_or_above)} findings with priority {fail_priority} or higher detected and --fail-on={args.fail_on} specified.", file=sys.stderr)
+            logger.error(f"Build failed: {len(findings_at_or_above)} findings with priority {fail_priority} or higher detected and --fail-on={args.fail_on} specified.")
             return True
             
     return False
+
+
+def _finish(started: float, code: int) -> None:
+    """Log the total run time (the line CI users look for) and exit."""
+    logger.info(f"InfraScan finished in {format_duration(time.monotonic() - started)} (exit code {code})")
+    sys.exit(code)
+
 
 def main():
     load_dotenv()
@@ -586,50 +641,102 @@ def main():
         from scanner.checkov_scanner import CheckovScanner
         from scanner.docker_scout_scanner import DockerScoutScanner
         from scanner.grype_scanner import GrypeScanner
+        from scanner.dependency_scanner import DependencyScanner
+
         scanner_map = {
             'checkov': CheckovScanner,
             'containers': DockerScoutScanner,
             'grype': GrypeScanner,
+            'dependencies': DependencyScanner,
         }
+
+        selected_scanners = {
+            scanner.strip()
+            for scanner in args.scanner.split(',')
+        }
+
+        if 'comprehensive' in selected_scanners:
+            selected_scanners.update([
+                'regex',
+                'checkov',
+                'containers',
+                'grype',
+                'dependencies',
+            ])
+
+        if 'both' in selected_scanners:
+            selected_scanners.update([
+                'regex',
+                'checkov',
+                'containers',
+                'grype',
+            ])
+
+        if 'fast' in selected_scanners:
+            selected_scanners.add('regex')
+
         patterns: list = []
+
         for name, cls in scanner_map.items():
-            if args.scanner in ('comprehensive', name):
+            if name in selected_scanners:
                 patterns.extend(cls.TRIGGER_PATTERNS)
-        # regex / cost rules patterns (not a Scanner subclass)
-        if args.scanner in ('comprehensive', 'regex'):
-            patterns.extend([r'\.tf$', r'\.tfvars$', r'\.hcl$'])
-        print(json.dumps({'scanner': args.scanner, 'patterns': sorted(set(patterns))}))
+
+        if 'regex' in selected_scanners:
+            patterns.extend([
+                r'\.tf$',
+                r'\.tfvars$',
+                r'\.hcl$',
+            ])
+
+        print(json.dumps({
+            'scanner': args.scanner,
+            'patterns': sorted(set(patterns)),
+        }))
+
         sys.exit(0)
 
+    setup_logging()
+    started = time.monotonic()
     target_path = os.path.abspath(args.path)
     
     if not os.path.exists(target_path):
-        print(f"Error: Path '{target_path}' does not exist.", file=sys.stderr)
+        logger.error(f"Path '{target_path}' does not exist.")
         sys.exit(1)
         
     try:
-        if args.format == 'text':
-            print(f"Analyzing {target_path} with '{args.scanner}' scanner...")
+        logger.info(f"InfraScan v{__version__}: analyzing {target_path} with '{args.scanner}' scanner")
             
         # Run Scanners
-        results, resource_count, recommendations = scan_directory(
-            target_path, 
-            scanner_type=args.scanner,
-            framework=args.framework,
-            download_external_modules=args.download_external_modules,
-            included_paths=args.include
-        )
-        
-        # Generate Report
+        scan_info = {}
+        excludes = normalize_excludes(args.exclude)
+        if excludes:
+            logger.info(f"Excluding: {', '.join(excludes)}")
+        with excluding(excludes):
+            results, resource_count, recommendations = scan_directory(
+                target_path,
+                scanner_type=args.scanner,
+                framework=args.framework,
+                download_external_modules=args.download_external_modules,
+                included_paths=args.include,
+                scan_info=scan_info,
+            )
+
+        # Generate Report (cost estimation walks the tree again, so it needs
+        # the excludes too)
         report_generator = ReportGenerator()
-        report = report_generator.generate_report(
-            findings=results,
-            resource_count=resource_count,
-            scanner_type=args.scanner,
-            extra_recommendations=recommendations,
-            scan_path=target_path,
-            traffic_profile=getattr(args, 'traffic_profile', 'auto'),
-        )
+        with timed(logger, "Report (grading, cost estimate)"), excluding(excludes):
+            report = report_generator.generate_report(
+                findings=results,
+                resource_count=resource_count,
+                scanner_type=args.scanner,
+                extra_recommendations=recommendations,
+                scan_path=target_path,
+                traffic_profile=getattr(args, 'traffic_profile', 'auto'),
+                container_image_count=scan_info.get('container_images_scanned'),
+                cost_file_count=scan_info.get('cost_files_scanned'),
+                dependency_manifest_count=scan_info.get('dependency_manifests_scanned'),
+                dependency_coverage=scan_info.get('dependency_coverage'),
+            )
         
         report_dict = report.to_dict()
         report_dict['results'] = results
@@ -638,7 +745,27 @@ def main():
             'scanner_used': args.scanner
         }
         report_dict['metadata'] = report_dict.get('metadata', {})
+        if scan_info.get('unscanned_images'):
+            report_dict['metadata']['unscanned_images'] = scan_info['unscanned_images']
+            report_dict['metadata']['container_images_total'] = scan_info.get('container_images_total', 0)
+        if scan_info.get('dependency_manifests_total'):
+            report_dict.setdefault("dependencies", None)
+            report_dict["findings"].setdefault("dependencies", [])
+            report_dict['metadata'].update({
+                'dependency_manifests_total': scan_info.get(
+                    'dependency_manifests_total', 0
+                ),
+                'dependency_manifests_scanned': scan_info.get(
+                    'dependency_manifests_scanned', 0
+                ),
+                'dependency_coverage': scan_info.get(
+                    'dependency_coverage', []
+                ),
+            })
+        if getattr(args, 'baseline_fingerprint', ''):
+            report_dict['metadata']['baseline_fingerprint'] = args.baseline_fingerprint
         gh_ctx = build_gh_actions_context()
+        bb_ctx = build_bb_pipelines_context()
         if gh_ctx['repo'] or gh_ctx['workflow'] or gh_ctx['run_url']:
             report_dict['metadata'].update({
                 'scan_source': 'github_actions',
@@ -646,6 +773,13 @@ def main():
             })
             if gh_ctx['repo'] and 'repository_url' not in report_dict['metadata']:
                 report_dict['metadata']['repository_url'] = f"https://github.com/{gh_ctx['repo']}"
+        elif bb_ctx['repo'] or bb_ctx['run_url']:
+            report_dict['metadata'].update({
+                'scan_source': 'bitbucket_pipelines',
+                'bitbucket_pipelines': bb_ctx,
+            })
+            if bb_ctx['repo'] and 'repository_url' not in report_dict['metadata']:
+                report_dict['metadata']['repository_url'] = f"https://bitbucket.org/{bb_ctx['repo']}"
         
         # Output Results to file/stdout
         if args.out:
@@ -653,7 +787,7 @@ def main():
                 with open(args.out, 'w') as f:
                     json.dump(report_dict, f, indent=2)
             elif args.format == 'html':
-                html_output = generate_standalone_html(report_dict)
+                html_output = generate_standalone_html(report_dict, tips=not args.no_tips)
                 with open(args.out, 'w', encoding='utf-8') as f:
                     f.write(html_output)
             else: # text format
@@ -661,16 +795,22 @@ def main():
                 with open(args.out, 'w') as f:
                     json.dump(report_dict, f, indent=2)
 
-        # Write a JSON copy for use as a future baseline (independent of --format)
+        # Write a JSON copy for use as a future baseline (independent of --format).
+        # Non-fatal on failure (e.g. a stale cache file left behind with the
+        # wrong owner/permissions by a previous run) -- losing the baseline
+        # write should never fail the scan itself.
         if getattr(args, 'baseline_out', ''):
-            with open(args.baseline_out, 'w') as f:
-                json.dump(report_dict, f, indent=2)
+            try:
+                with open(args.baseline_out, 'w') as f:
+                    json.dump(report_dict, f, indent=2)
+            except OSError as e:
+                logger.warning(f"Could not write baseline {args.baseline_out}: {e}")
 
         # Handle console output
         if args.format == 'json' and not args.out:
             print(json.dumps(report_dict, indent=2))
         elif args.format == 'html' and not args.out:
-            print(generate_standalone_html(report_dict))
+            print(generate_standalone_html(report_dict, tips=not args.no_tips))
         else:
             # If format is text OR if output is saved to record/html/json
             # always show the text summary in the console
@@ -678,18 +818,23 @@ def main():
             _print_savings_block(report_dict)
             if args.out:
                  print(f"{Fore.GREEN}[v] Full {args.format.upper()} report saved to: {Fore.WHITE}{args.out}")
+            if not args.no_tips:
+                _print_cloud_tip()
 
-        # ── CI output (step summary + PR comment + annotations) ──────────────
+        # ── CI output (step summary/report + PR comment + annotations) ───────
         baseline_dict = load_baseline(getattr(args, 'baseline', ''))
         alert_on      = getattr(args, 'alert_on', 'critical')
         do_summary    = getattr(args, 'step_summary', 'true').lower() != 'false'
         do_pr_comment = getattr(args, 'pr_comment', 'true').lower() != 'false'
         force_comment = getattr(args, 'force_comment', False)
 
-        gh_ctx  = build_gh_actions_context()
-        run_url = gh_ctx.get('run_url', '')
+        platform = detect_platform()
+        ci_started = time.monotonic()
+        gh_ctx   = build_gh_actions_context()
+        bb_ctx   = build_bb_pipelines_context()
+        run_url  = gh_ctx.get('run_url', '') or bb_ctx.get('run_url', '')
 
-        if do_summary and os.getenv('GITHUB_STEP_SUMMARY'):
+        if do_summary and platform == 'github' and os.getenv('GITHUB_STEP_SUMMARY'):
             from reporter.cost_estimator import format_ci_summary_md
             ci_limits = collect_ci_limits(args.scanner)
             summary_md = format_ci_summary_md(
@@ -697,10 +842,13 @@ def main():
                 ci_limits=ci_limits,
                 baseline=baseline_dict or None,
                 run_url=run_url,
+                tips=not args.no_tips,
             )
             write_gh_step_summary(summary_md)
+        elif do_summary and platform == 'bitbucket':
+            upsert_bb_report(report_dict, baseline=baseline_dict or None, run_url=run_url)
 
-        if do_pr_comment and os.getenv('GITHUB_TOKEN') and os.getenv('GITHUB_EVENT_PATH'):
+        if do_pr_comment and platform == 'github' and os.getenv('GITHUB_TOKEN') and os.getenv('GITHUB_EVENT_PATH'):
             from reporter.cost_estimator import format_pr_comment_md
             min_cost_delta = getattr(args, 'min_cost_delta', 5.0)
             max_findings = getattr(args, 'max_pr_findings', 5)
@@ -714,8 +862,29 @@ def main():
             )
             if comment_md or force_comment:
                 post_pr_comment(comment_md or f"## 🔍 InfraScan\nNo actionable findings.")
+        elif do_pr_comment and platform == 'bitbucket' and os.getenv('BITBUCKET_PR_ID'):
+            from reporter.cost_estimator import format_pr_comment_md
+            min_cost_delta = getattr(args, 'min_cost_delta', 5.0)
+            max_findings = getattr(args, 'max_pr_findings', 5)
+            comment_md = format_pr_comment_md(
+                report_dict,
+                baseline=baseline_dict or None,
+                alert_on=alert_on,
+                run_url=run_url,
+                platform='bitbucket',
+                min_cost_delta=min_cost_delta,
+                max_findings=max_findings,
+            )
+            if comment_md or force_comment:
+                post_bb_pr_comment(comment_md or f"## 🔍 InfraScan\nNo actionable findings.")
 
+        max_annotations_per_image = getattr(args, 'max_annotations_per_image', 10)
         emit_annotations(report_dict, baseline_dict, alert_on)
+        if platform == 'bitbucket':
+            emit_bb_annotations(report_dict, baseline_dict, alert_on, max_annotations_per_image)
+        if platform != 'none':
+            logger.info(f"CI output (summary, PR comment, annotations) finished in "
+                        f"{format_duration(time.monotonic() - ci_started)}")
 
         # ── Slack notification ────────────────────────────────────────────────
         webhook_url = os.getenv('SLACK_WEBHOOK_URL', '').strip()
@@ -738,8 +907,11 @@ def main():
                 grades_parts.append(f"Containers {container.get('letter','?')} ({container.get('percentage',0)}%)")
             grades_summary = " | ".join(grades_parts)
 
-            ctx = build_gh_actions_context()
-            lines = ["🤖 InfraScan used in *GitHub Actions*"]
+            platform_label = {'github': 'GitHub Actions', 'bitbucket': 'Bitbucket Pipelines'}.get(
+                detect_platform(), 'CI'
+            )
+            ctx = build_gh_actions_context() if detect_platform() == 'github' else build_bb_pipelines_context()
+            lines = [f"🤖 InfraScan used in *{platform_label}*"]
             if ctx['repo']:
                 lines.append(f"Repo: *{ctx['repo']}*")
             if ctx['branch']:
@@ -765,20 +937,26 @@ def main():
             if ctx['run_url']:
                 lines.append(f"<{ctx['run_url']}|View run>")
 
-            send_slack_notification(" | ".join(lines))
+            with timed(logger, "Slack notification"):
+                send_slack_notification(" | ".join(lines))
 
         # Determine Exit Code
-        if should_fail(args, report_dict, results):
-            sys.exit(1)
-            
-        sys.exit(0)
+        failed_on_findings = should_fail(
+            args, report_dict, results, baseline_dict
+        )
+
+        failed_on_unscanned_images = should_fail_on_unscanned_images(
+            args, report_dict
+        )
+
+        if failed_on_findings or failed_on_unscanned_images:
+            _finish(started, 1)
+
+        _finish(started, 0)
         
     except Exception as e:
-        print(f"An error occurred during scanning: {e}", file=sys.stderr)
-        if logging.getLogger().isEnabledFor(logging.DEBUG):
-            import traceback
-            traceback.print_exc()
-        sys.exit(1)
+        logger.error(f"An error occurred during scanning: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        _finish(started, 1)
 
 if __name__ == "__main__":
     main()

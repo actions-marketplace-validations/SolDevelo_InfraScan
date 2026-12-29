@@ -11,7 +11,18 @@ class ScanResult:
     findings: List[Dict[str, Any]] = field(default_factory=list)
     extra_recommendations: List[str] = field(default_factory=list)
     auth_failed: bool = False
-
+    # Container scanners: images that were found but couldn't be scanned
+    # ({'image', 'file', 'reason'}), and how many images there were in total --
+    # a failed pull otherwise looks exactly like a clean image.
+    unscanned_images: List[Dict[str, str]] = field(default_factory=list)
+    images_total: int = 0
+    # How many images were actually scanned (clean ones included) -- the
+    # container grade's denominator. None when the scanner doesn't track it.
+    images_scanned: Optional[int] = None
+    # Dependency scanner coverage information.
+    dependency_manifests_total: int = 0
+    dependency_manifests_scanned: Optional[int] = None
+    dependency_coverage: List[Dict[str, str]] = field(default_factory=list)
 
 class Scanner(ABC):
     """Common interface for all scanners (Checkov, Grype, Docker Scout, ...)."""
